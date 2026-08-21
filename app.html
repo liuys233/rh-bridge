@@ -1,0 +1,507 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RH Bridge</title>
+  <link rel="stylesheet" href="app.css" />
+</head>
+<body>
+  <a class="skip-link" href="#appMain">跳到主要内容</a>
+
+  <div class="app-shell">
+    <nav class="view-nav">
+      <button id="tabWorkspace" class="nav-tab active" type="button">
+        <span class="nav-tab-label">工作台</span>
+      </button>
+      <button id="tabSettings" class="nav-tab" type="button">
+        <span class="nav-tab-label">设置</span>
+      </button>
+    </nav>
+
+    <main id="appMain" class="panel-main">
+      <section id="viewWorkspace" class="panel-view active">
+        <div class="panel-header-strip">
+          <div class="panel-header-main">
+            <div class="panel-heading-group">
+              <p class="panel-eyebrow">任务工作台</p>
+              <h2 class="panel-title">RunningHub 任务工作台</h2>
+            </div>
+          </div>
+          <div class="panel-header-side">
+            <div id="accountSummary" class="account-summary is-empty">
+              <div class="metric-pill">
+                <span class="metric-label">余额</span>
+                <strong id="accountBalanceValue" class="metric-value">--</strong>
+              </div>
+              <div class="metric-pill">
+                <span class="metric-label">RH 币</span>
+                <strong id="accountCoinsValue" class="metric-value">--</strong>
+              </div>
+            </div>
+            <div class="workspace-header-actions">
+              <button id="btnDonate" class="ghost-btn" type="button">支持项目</button>
+              <span class="version-text">v2.5.3</span>
+            </div>
+          </div>
+        </div>
+
+        <section class="surface-card workspace-app-card">
+          <div class="workspace-app-toolbar">
+            <div class="workspace-app-label">选择应用</div>
+            <div class="inline-actions workspace-app-actions">
+              <button id="btnOpenAppPicker" class="mini-btn" type="button">切换</button>
+              <button id="btnRefreshWorkspaceApps" class="mini-btn" type="button">刷新</button>
+              <button id="btnCreateQuickEntry" class="mini-btn" type="button" title="把当前应用和参数保存为快捷入口">快捷</button>
+            </div>
+          </div>
+          <div id="appPickerMeta" class="selection-meta workspace-app-meta">暂未选择应用</div>
+        </section>
+
+        <section id="workspaceInputArea" class="surface-card workspace-input-card">
+          <div id="imageInputContainer" class="input-zone input-zone-image" hidden></div>
+          <div id="dynamicInputContainer" class="input-zone input-zone-form">
+            <div class="empty-panel">
+              <h4>动态表单区</h4>
+              <p>选择应用后，这里会根据应用输入结构渲染文本、图像、布尔和枚举字段。</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="surface-card workspace-run-card">
+          <div class="action-row workspace-run-actions">
+            <button id="btnRun" class="primary-btn workspace-run-btn" type="button" disabled>开始运行</button>
+          </div>
+          <div id="runningTaskList" class="running-task-list">
+            <div class="running-task-empty">当前没有进行中的任务。</div>
+          </div>
+          <div id="taskStatusSummary" class="summary-strip">后台任务：暂时空闲</div>
+        </section>
+
+        <section class="surface-card log-card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">运行日志</h3>
+            </div>
+            <button id="btnClearLog" class="mini-btn" type="button">清空</button>
+          </div>
+          <textarea id="logWindow" class="log-window" readonly>[系统] RH Bridge 已启动，等待选择应用并提交任务。</textarea>
+        </section>
+
+        <div class="workspace-footer-links">
+          <button id="btnOpenRunningHubSite" class="ghost-btn" type="button">打开 RunningHub</button>
+          <button id="btnOpenTutorialSite" class="ghost-btn" type="button">使用教程</button>
+        </div>
+
+        <input id="imageCaptureMaxDimension" type="hidden" value="1536" />
+        <input id="imageCaptureQuality" type="hidden" value="82" />
+      </section>
+
+      <section id="viewSettings" class="panel-view is-hidden">
+        <div class="panel-header-strip">
+          <div class="panel-header-main">
+            <div class="panel-heading-group">
+              <p class="panel-eyebrow">运行设置</p>
+              <h2 class="panel-title">设置</h2>
+            </div>
+          </div>
+          <div class="panel-header-side">
+            <button id="btnDonateSettings" class="ghost-btn" type="button">支持项目</button>
+            <span class="version-text">v2.5.3</span>
+          </div>
+        </div>
+
+        <div class="settings-grid">
+          <section class="surface-card">
+            <div class="card-head">
+              <h3 class="card-title">API 设置</h3>
+            </div>
+            <div class="form-stack">
+              <label class="field">
+                <span class="field-label">RunningHub API Key</span>
+                <input id="settingsApiKeyInput" class="field-input" type="password" placeholder="保存在宿主本地存储中" />
+              </label>
+              <label class="field">
+                <span class="field-label">API 档案名称</span>
+                <input id="settingsApiProfileNameInput" class="field-input" type="text" placeholder="例如：主账号、客户项目 A" />
+              </label>
+              <label class="field">
+                <span class="field-label">当前使用</span>
+                <select id="settingsApiProfileSelect" class="field-input">
+                  <option value="">尚未保存 API 档案</option>
+                </select>
+              </label>
+              <div class="action-row">
+                <button id="btnResetSettings" class="secondary-btn api-visibility-btn" type="button" aria-label="显示 API Key" title="显示 API Key" aria-pressed="false">
+                  <span class="api-visibility-icon" aria-hidden="true">显示</span>
+                </button>
+                <button id="btnNewApiProfile" class="secondary-btn" type="button">新增</button>
+                <button id="btnDeleteApiProfile" class="secondary-btn" type="button">删除</button>
+                <button id="btnSaveSettings" class="primary-btn" type="button">保存设置</button>
+              </div>
+              <div id="apiProfileList" class="api-profile-list"></div>
+              <div id="settingsStatusSummary" class="summary-strip">设置尚未加载</div>
+            </div>
+          </section>
+
+          <details class="surface-card settings-collapsible" open>
+            <summary class="settings-collapse-summary">高级设置</summary>
+            <div class="form-stack collapsible-body">
+              <div class="summary-strip">这里的选项会在修改后自动保存并立即生效。</div>
+              <div class="dual-grid">
+                <label class="field">
+                  <span class="field-label">轮询间隔（秒）</span>
+                  <input id="settingsPollIntervalInput" class="field-input" type="number" min="1" max="15" placeholder="1-15 秒" />
+                </label>
+                <label class="field">
+                  <span class="field-label">任务超时（秒）</span>
+                  <input id="settingsTimeoutInput" class="field-input" type="number" min="10" max="600" placeholder="10-600 秒" />
+                </label>
+                <label class="field">
+                  <span class="field-label">最大并发任务数</span>
+                  <input id="settingsMaxConcurrentTasksInput" class="field-input" type="number" min="1" max="100" placeholder="1-100" />
+                </label>
+              </div>
+              <label class="field">
+                <span class="field-label">AI 优化应用 ID</span>
+                <input id="settingsAiOptimizeAppIdInput" class="field-input" type="text" placeholder="填写 RunningHub AI优化应用 ID" />
+              </label>
+              <div class="action-row">
+                <button id="btnResetAiOptimizeAppId" class="secondary-btn" type="button">恢复默认</button>
+              </div>
+              <div class="field toggle-field settings-toggle-field">
+                <span class="field-label">多图输入保护</span>
+                <label class="checkbox-line">
+                  <input id="settingsAutoFillEmptyImageInputs" type="checkbox" />
+                  <span>参考图或副图为空时，自动复用主图</span>
+                </label>
+                <span class="field-hint settings-field-hint">关闭时空的可选图片字段会直接跳过；开启后仅补齐参考图、副图等普通图片字段，不会补齐遮罩、控制图、深度图或姿态图。</span>
+              </div>
+              <div class="field toggle-field settings-toggle-field">
+                <span class="field-label">应用切换密度</span>
+                <label class="checkbox-line">
+                  <input id="settingsAppPickerLayoutInput" type="checkbox" />
+                  <span>使用仅文字的高密度列表</span>
+                </label>
+                <span class="field-hint settings-field-hint">关闭时保持封面图加文字的卡片样式；开启后应用切换面板会隐藏封面图，让同屏显示更多应用。</span>
+              </div>
+            </div>
+          </details>
+
+          <details class="surface-card settings-collapsible app-management-collapsible">
+            <summary class="settings-collapse-summary">AI 应用管理（高级）</summary>
+            <div class="form-stack">
+              <label class="field">
+                <span class="field-label">应用 ID / URL</span>
+                <input id="appEditorAppIdInput" class="field-input" type="text" placeholder="例如：123456 或 RunningHub 应用链接" />
+              </label>
+              <div class="action-row">
+                <button id="btnParseApp" class="secondary-btn" type="button">解析</button>
+              </div>
+              <label class="field">
+                <span class="field-label">应用名称</span>
+                <input id="appEditorNameInput" class="field-input" type="text" placeholder="例如：SDXL 风格化" />
+              </label>
+              <label class="field is-hidden">
+                <span class="field-label">说明</span>
+                <textarea id="appEditorDescriptionInput" class="field-input field-textarea" rows="2"></textarea>
+              </label>
+              <label class="field">
+                <span class="field-label">预览图 URL / 路径</span>
+                <input id="appEditorPreviewImageInput" class="field-input" type="text" placeholder="可选：RunningHub 封面、图片 URL、plugin:/ 或 data:image" />
+              </label>
+              <label class="field is-hidden">
+                <span class="field-label">输入结构 JSON</span>
+                <textarea id="appEditorInputsInput" class="field-input field-textarea" rows="8"></textarea>
+              </label>
+              <div id="appEditorSchemaSummary" class="summary-strip is-hidden">输入结构摘要</div>
+              <div id="appEditorStatus" class="summary-strip">输入应用 ID 或链接后解析，确认名称后保存。</div>
+              <div class="action-row">
+                <button id="btnDeleteEditingApp" class="secondary-btn" type="button" hidden>删除当前应用</button>
+                <button id="btnSaveEditingApp" class="primary-btn" type="button">保存应用</button>
+              </div>
+              <div class="dual-grid">
+                <label class="field">
+                  <span class="field-label">搜索应用</span>
+                  <input id="appManagerSearchInput" class="field-input" type="search" placeholder="按名称、ID 或说明搜索" />
+                </label>
+                <label class="field">
+                  <span class="field-label">排序方式</span>
+                  <select id="appManagerSortInput" class="field-input">
+                    <option value="manual" selected>手动排序</option>
+                    <option value="updated_desc">最近更新优先</option>
+                    <option value="created_desc">最近创建优先</option>
+                    <option value="name_asc">名称 A-Z</option>
+                    <option value="name_desc">名称 Z-A</option>
+                  </select>
+                </label>
+              </div>
+              <div id="savedAppsSummary" class="summary-strip">应用列表尚未加载</div>
+              <div id="savedAppsList" class="list-shell compact-list-shell"></div>
+              <textarea id="appTransferInput" class="field-input field-textarea is-hidden" rows="6" hidden></textarea>
+              <div class="action-row">
+                <button id="btnExportApps" class="secondary-btn" type="button">导出应用</button>
+                <button id="btnImportApps" class="primary-btn" type="button">导入应用</button>
+              </div>
+            </div>
+          </details>
+
+          <details class="surface-card settings-collapsible" id="templateSettingsDetails">
+            <summary class="settings-collapse-summary">提示词模板</summary>
+            <div class="form-stack">
+              <label class="field">
+                <span class="field-label">模板标题</span>
+                <input id="templateTitleInput" class="field-input" type="text" placeholder="例如：高质量二次元" />
+              </label>
+              <label class="field">
+                <span class="field-label">模板内容</span>
+                <textarea id="templateContentInput" class="field-input field-textarea" rows="5" placeholder="输入模板文本"></textarea>
+              </label>
+              <div id="templateStatusSummary" class="summary-strip">填写标题和内容后即可保存模板。</div>
+              <div class="action-row">
+                <button id="btnResetTemplateEditor" class="secondary-btn" type="button">创建模板</button>
+                <button id="btnSaveTemplate" class="primary-btn" type="button">保存模板</button>
+              </div>
+              <div class="dual-grid">
+                <label class="field">
+                  <span class="field-label">搜索模板</span>
+                  <input id="templateManagerSearchInput" class="field-input" type="search" placeholder="按标题或内容关键词搜索" />
+                </label>
+                <label class="field">
+                  <span class="field-label">排序方式</span>
+                  <select id="templateManagerSortInput" class="field-input">
+                    <option value="manual" selected>手动排序</option>
+                    <option value="updated_desc">最近更新优先</option>
+                    <option value="created_desc">最近创建优先</option>
+                    <option value="title_asc">标题 A-Z</option>
+                    <option value="title_desc">标题 Z-A</option>
+                  </select>
+                </label>
+              </div>
+              <div id="savedTemplatesSummary" class="summary-strip">模板列表尚未加载</div>
+              <div id="savedTemplatesList" class="list-shell compact-list-shell"></div>
+            </div>
+          </details>
+
+          <details class="surface-card settings-collapsible">
+            <summary class="settings-collapse-summary">诊断与调试</summary>
+            <div class="form-stack">
+              <div id="thirdPartyStatusSummary" class="summary-strip">等待诊断信息。</div>
+              <div class="action-row">
+                <button id="btnLoadParseDebug" class="secondary-btn" type="button">加载解析调试</button>
+              </div>
+              <pre id="parseDebugOutput" class="parse-debug-output"></pre>
+            </div>
+          </details>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="appPickerModal" class="overlay-modal">
+    <div id="appPickerBackdrop" class="overlay-backdrop"></div>
+    <section class="overlay-card resizable-overlay-card">
+      <div class="card-head">
+        <div>
+          <p class="card-kicker">工作台</p>
+          <h3 id="appPickerTitle" class="card-title">选择与管理应用</h3>
+        </div>
+        <button id="appPickerModalClose" class="mini-btn" type="button">关闭</button>
+      </div>
+
+      <div id="appPickerListView" class="app-picker-view">
+        <div class="picker-topbar">
+          <label class="field app-picker-search-field">
+            <span class="field-label">搜索应用</span>
+            <input id="appPickerSearchInput" class="field-input" type="search" placeholder="输入应用名称或应用 ID 进行筛选" />
+          </label>
+          <button id="btnAppPickerAddApp" class="secondary-btn" type="button">添加应用</button>
+        </div>
+
+        <div class="picker-toolbar">
+          <span class="picker-caption">已保存应用</span>
+          <span id="appPickerStats" class="picker-stats">0 / 0</span>
+        </div>
+
+        <div id="appPickerList" class="picker-list"></div>
+      </div>
+
+      <div id="appPickerEditorView" class="app-picker-view app-picker-editor-view" hidden>
+        <label class="field">
+          <span class="field-label">应用 ID / URL</span>
+          <input id="appPickerEditorAppIdInput" class="field-input" type="text" placeholder="例如：123456 或 RunningHub 应用链接" />
+        </label>
+        <div class="action-row">
+          <button id="btnParsePickerApp" class="secondary-btn" type="button">解析</button>
+        </div>
+        <label class="field">
+          <span class="field-label">应用名称</span>
+          <input id="appPickerEditorNameInput" class="field-input" type="text" placeholder="例如：SDXL 风格化" />
+        </label>
+        <label class="field">
+          <span class="field-label">说明</span>
+          <textarea id="appPickerEditorDescriptionInput" class="field-input field-textarea" rows="2"></textarea>
+        </label>
+        <label class="field">
+          <span class="field-label">预览图 URL / 路径</span>
+          <input id="appPickerEditorPreviewImageInput" class="field-input" type="text" placeholder="可选：RunningHub 封面、图片 URL、plugin:/ 或 data:image" />
+        </label>
+        <label class="field">
+          <span class="field-label">输入结构 JSON</span>
+          <textarea id="appPickerEditorInputsInput" class="field-input field-textarea" rows="7"></textarea>
+        </label>
+        <div id="appPickerEditorSchemaSummary" class="summary-strip">输入结构摘要</div>
+        <div id="appPickerEditorStatus" class="summary-strip">输入应用 ID 或链接后解析，确认名称后保存。</div>
+        <div class="action-row">
+          <button id="btnCancelPickerAppEditor" class="secondary-btn" type="button">取消</button>
+          <button id="btnSavePickerAppEditor" class="primary-btn" type="button">保存应用</button>
+        </div>
+      </div>
+
+      <div id="appPickerConfirmView" class="app-picker-view app-picker-confirm-view" hidden>
+        <h4 id="appPickerConfirmTitle" class="confirm-title">确认操作</h4>
+        <div id="appPickerConfirmMessage" class="summary-strip">确定继续吗？</div>
+        <div class="action-row">
+          <button id="btnCancelAppPickerConfirm" class="secondary-btn" type="button">取消</button>
+          <button id="btnConfirmAppPickerAction" class="primary-btn" type="button">确认</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="quickEntryNameModal" class="overlay-modal">
+    <div id="quickEntryNameBackdrop" class="overlay-backdrop"></div>
+    <section class="overlay-card quick-entry-name-card">
+      <div class="card-head">
+        <div>
+          <p class="card-kicker">工作台</p>
+          <h3 id="quickEntryNameTitle" class="card-title">添加到快捷入口</h3>
+        </div>
+        <button id="quickEntryNameModalClose" class="mini-btn" type="button">关闭</button>
+      </div>
+
+      <label class="field">
+        <span class="field-label">名称</span>
+        <input id="quickEntryNameInput" class="field-input" type="text" placeholder="例如：一键磨皮" />
+      </label>
+      <div id="quickEntryNameHint" class="summary-strip">将保存当前应用和全部非图片参数。运行时会要求先框选 Photoshop 区域。</div>
+      <div class="action-row">
+        <button id="btnCancelQuickEntryName" class="secondary-btn" type="button">取消</button>
+        <button id="btnSaveQuickEntryName" class="primary-btn" type="button">保存</button>
+      </div>
+    </section>
+  </div>
+
+  <div id="quickEntryDeleteModal" class="overlay-modal">
+    <div id="quickEntryDeleteBackdrop" class="overlay-backdrop"></div>
+    <section class="overlay-card quick-entry-name-card">
+      <div class="card-head">
+        <div>
+          <p class="card-kicker">工作台</p>
+          <h3 class="card-title">删除快捷入口</h3>
+        </div>
+        <button id="quickEntryDeleteModalClose" class="mini-btn" type="button">关闭</button>
+      </div>
+
+      <div id="quickEntryDeleteHint" class="summary-strip">确定删除这个快捷入口吗？</div>
+      <div class="action-row">
+        <button id="btnCancelQuickEntryDelete" class="secondary-btn" type="button">取消</button>
+        <button id="btnConfirmQuickEntryDelete" class="primary-btn" type="button">删除</button>
+      </div>
+    </section>
+  </div>
+
+  <div id="quickEntryNoticeModal" class="overlay-modal">
+    <div id="quickEntryNoticeBackdrop" class="overlay-backdrop"></div>
+    <section class="overlay-card quick-entry-notice-card">
+      <div class="card-head">
+        <div>
+          <p class="card-kicker">快捷入口</p>
+          <h3 id="quickEntryNoticeTitle" class="card-title">运行前需要选区</h3>
+        </div>
+        <button id="quickEntryNoticeModalClose" class="mini-btn" type="button">关闭</button>
+      </div>
+
+      <div id="quickEntryNoticeHint" class="summary-strip quick-entry-notice-hint">请先在 Photoshop 中框选要处理的区域，再运行快捷入口。</div>
+      <div class="action-row">
+        <button id="btnConfirmQuickEntryNotice" class="primary-btn" type="button">知道了</button>
+      </div>
+    </section>
+  </div>
+
+  <div id="aiOptimizeModal" class="overlay-modal">
+    <div id="aiOptimizeBackdrop" class="overlay-backdrop"></div>
+    <section class="overlay-card ai-optimize-modal-card">
+      <div class="card-head">
+        <div>
+          <p class="card-kicker">工作台</p>
+          <h3 class="card-title">AI优化提示词</h3>
+        </div>
+        <button id="aiOptimizeModalClose" class="mini-btn" type="button">关闭</button>
+      </div>
+
+      <div id="aiOptimizeStatusHint" class="summary-strip">点击下方按钮可对当前提示词进行 AI 优化。</div>
+
+      <label class="field">
+        <span class="field-label">预览文本</span>
+        <textarea id="aiOptimizePreviewText" class="field-input field-textarea" rows="10" placeholder="AI 优化后的提示词将显示在这里。"></textarea>
+      </label>
+
+      <div class="action-row">
+        <button id="btnAiOptimizeCancel" class="secondary-btn" type="button">取消</button>
+        <button id="btnAiOptimizeAppend" class="secondary-btn" type="button">追加到当前</button>
+        <button id="btnAiOptimizeReplace" class="primary-btn" type="button">替换当前</button>
+      </div>
+    </section>
+  </div>
+
+  <div id="templatePickerModal" class="overlay-modal">
+    <div id="templatePickerBackdrop" class="overlay-backdrop"></div>
+    <section class="overlay-card resizable-overlay-card">
+      <div class="card-head">
+        <div>
+          <p class="card-kicker">工作台</p>
+          <h3 class="card-title">选择提示词模板</h3>
+        </div>
+        <button id="templatePickerModalClose" class="mini-btn" type="button">关闭</button>
+      </div>
+
+      <label class="field">
+        <span class="field-label">搜索模板</span>
+        <input id="templatePickerSearchInput" class="field-input" type="search" placeholder="输入标题或内容关键词筛选" />
+      </label>
+
+      <div id="templatePickerHint" class="summary-strip">从下方列表选择一个模板。</div>
+      <div id="templatePickerList" class="picker-list"></div>
+
+      <div class="action-row">
+        <button id="btnTemplatePickerClose" class="secondary-btn" type="button">关闭</button>
+        <button id="btnTemplatePickerApply" class="primary-btn" type="button">应用模板</button>
+      </div>
+    </section>
+  </div>
+
+  <div id="donationModal" class="overlay-modal">
+    <div id="donationBackdrop" class="overlay-backdrop"></div>
+    <section class="overlay-card donation-overlay-card">
+      <div class="card-head">
+        <div>
+          <p class="card-kicker">支持项目</p>
+          <h3 class="card-title">感谢支持 RH Bridge</h3>
+        </div>
+        <button id="donationModalClose" class="mini-btn" type="button">关闭</button>
+      </div>
+
+      <div id="donationStatusHint" class="summary-strip">如果这个插件对你有帮助，欢迎通过下方链接访问 RunningHub 支持项目持续维护。</div>
+
+      <div class="action-row donation-shortcuts">
+        <button class="secondary-btn donation-link-btn" type="button" data-donation-link="runninghub">访问 RunningHub</button>
+      </div>
+
+      <div class="donation-tip">感谢支持。也可在工作台底部使用“打开 RunningHub”和“使用教程”按钮。</div>
+    </section>
+  </div>
+
+  <script src="dist/app.bundle.js"></script>
+</body>
+</html>

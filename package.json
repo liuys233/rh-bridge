@@ -1,0 +1,14 @@
+{
+  "name": "rh-bridge-uxp",
+  "version": "1.0.0",
+  "description": "A Photoshop UXP plugin that connects Photoshop with RunningHub image workflows.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "build:watch": "node ./scripts/build.mjs --watch"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.3"
+  }
+}

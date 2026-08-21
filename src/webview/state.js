@@ -1,0 +1,437 @@
+(function initStateModule(global) {
+  const modules = (global.PixelRunnerModules = global.PixelRunnerModules || {});
+
+  const STORAGE_KEYS = {
+    API_KEY: "rh_api_key",
+    API_PROFILES: "pixelrunner.runninghub.apiProfiles.v1",
+    SETTINGS: "rh_settings",
+    APPS: "rh_ai_apps_v2",
+    PROMPT_TEMPLATES: "rh_prompt_templates",
+    PROMPT_TEMPLATE_CATEGORIES: "pixelrunner.promptTemplateCategories.v1",
+    LEGACY_APPS: ["rh_ai_apps", "rh_ai_apps_v1", "ai_apps", "runninghub_ai_apps"],
+    CURRENT_APP_ID: "pixelrunner.current_app_id",
+    WORKSPACE_MODE: "pixelrunner.workspaceMode",
+    QUICK_ENTRIES: "pixelrunner.quickEntries.v1"
+  };
+
+  const DEFAULT_AI_OPTIMIZE_APP_ID = "2042544874578251778";
+
+  const DEFAULT_SETTINGS = {
+    apiKey: "",
+    pollInterval: 2,
+    timeout: 180,
+    maxConcurrentTasks: 3,
+    aiOptimizeAppId: DEFAULT_AI_OPTIMIZE_APP_ID,
+    autoFillEmptyImageInputs: false,
+    appPickerLayout: "visual"
+  };
+
+  const DEFAULT_TEMPLATE_CATEGORY_ID = "default";
+  const DEFAULT_TEMPLATE_CATEGORY_NAME = "默认分类";
+
+  const state = {
+    apps: [],
+    currentApp: null,
+    workspaceMode: "app",
+    quickEntries: [],
+    templates: [],
+    templateCategories: [],
+    appPickerKeyword: "",
+    appPickerView: "picker",
+    appPickerEditingAppId: null,
+    appPickerEditorSnapshot: "",
+    appPickerPendingDeleteId: "",
+    appPickerConfirm: null,
+    appManagerKeyword: "",
+    appManagerSort: "manual",
+    templateManagerKeyword: "",
+    templateManagerSort: "manual",
+    templateManagerCategoryId: DEFAULT_TEMPLATE_CATEGORY_ID,
+    settings: { ...DEFAULT_SETTINGS },
+    apiProfiles: [],
+    activeApiProfileId: "",
+    settingsLoaded: false,
+    accountSummary: {
+      balance: null,
+      coins: null,
+      updatedAt: 0
+    },
+    hostRuntime: null,
+    currentDocumentInfo: null,
+    editingAppId: null,
+    editingTemplateId: null,
+    appEditorSnapshot: "",
+    templateEditorSnapshot: "",
+    formValues: {},
+    templatePicker: {
+      open: false,
+      targetKey: "",
+      selectedIds: [],
+      keyword: "",
+      categoryId: DEFAULT_TEMPLATE_CATEGORY_ID,
+      mode: "multiple",
+      maxSelection: 5,
+      applyMode: "replace"
+    },
+    imageCapture: {
+      asset: null,
+      assets: [],
+      selectedAssetId: "",
+      maxDimension: 1536,
+      quality: 82
+    },
+    lastRunPayload: null,
+    lastResult: {
+      appName: "",
+      sourceDocument: null,
+      outputUrl: "",
+      taskId: "",
+      placedAt: 0
+    },
+    runningTasks: [],
+    runningTask: {
+      taskId: "",
+      appName: "",
+      status: "idle"
+    }
+  };
+
+  function normalizeSettings(settings) {
+    const source = settings && typeof settings === "object" ? settings : {};
+    const pollInterval = Math.min(15, Math.max(1, Math.floor(Number(source.pollInterval) || DEFAULT_SETTINGS.pollInterval)));
+    const timeout = Math.min(600, Math.max(10, Math.floor(Number(source.timeout) || DEFAULT_SETTINGS.timeout)));
+    const maxConcurrentTasks = Math.min(100, Math.max(1, Math.floor(Number(source.maxConcurrentTasks) || DEFAULT_SETTINGS.maxConcurrentTasks)));
+
+    return {
+      apiKey: String(source.apiKey || "").trim(),
+      pollInterval,
+      timeout,
+      maxConcurrentTasks,
+      aiOptimizeAppId: String(source.aiOptimizeAppId || DEFAULT_AI_OPTIMIZE_APP_ID).trim() || DEFAULT_AI_OPTIMIZE_APP_ID,
+      autoFillEmptyImageInputs: source.autoFillEmptyImageInputs === true,
+      appPickerLayout: String(source.appPickerLayout || "") === "compact" ? "compact" : DEFAULT_SETTINGS.appPickerLayout,
+      activeApiProfileId: String(source.activeApiProfileId || "").trim()
+    };
+  }
+
+  function normalizeApiProfileRecord(profile, index = 0) {
+    const source = profile && typeof profile === "object" ? profile : {};
+    const apiKey = String(source.apiKey || "").trim();
+    const name = String(source.name || source.title || `API ${index + 1}`).trim() || `API ${index + 1}`;
+    const id = String(source.id || "").trim() || modules.runtime.createId("api");
+    const now = Date.now();
+    return {
+      id,
+      name,
+      apiKey,
+      createdAt: Number(source.createdAt) > 0 ? Number(source.createdAt) : now + index,
+      updatedAt: Number(source.updatedAt) > 0 ? Number(source.updatedAt) : now + index
+    };
+  }
+
+  function normalizeApiProfileList(profiles) {
+    const seenIds = new Set();
+    const seenKeys = new Set();
+    return (Array.isArray(profiles) ? profiles : [])
+      .map((item, index) => normalizeApiProfileRecord(item, index))
+      .filter((item) => {
+        const key = item.apiKey.toLowerCase();
+        if (!item.apiKey || seenKeys.has(key)) return false;
+        seenKeys.add(key);
+        if (seenIds.has(item.id)) item.id = modules.runtime.createId("api");
+        seenIds.add(item.id);
+        return true;
+      });
+  }
+
+  function getActiveApiProfile() {
+    const activeId = String(state.activeApiProfileId || state.settings.activeApiProfileId || "").trim();
+    return state.apiProfiles.find((item) => String(item.id) === activeId) || state.apiProfiles[0] || null;
+  }
+
+  function normalizeModelList(models, fallback) {
+    const source = Array.isArray(models) ? models : String(models || "").split(",");
+    const seen = new Set();
+    const out = [];
+    source.forEach((item) => {
+      const text = String(item || "").trim();
+      const key = text.toLowerCase();
+      if (!text || seen.has(key)) return;
+      seen.add(key);
+      out.push(text);
+    });
+    return out.length ? out : fallback.slice();
+  }
+
+  function normalizeSearchText(value) {
+    return String(value || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[\s_\-·.。:：/\\|()[\]{}"'`~!！?？,，;；]+/g, "");
+  }
+
+  function fuzzyMatchText(target, query) {
+    const rawQuery = String(query || "").trim();
+    if (!rawQuery) return true;
+    const rawTarget = String(target || "").trim();
+    if (!rawTarget) return false;
+
+    const normalizedTarget = normalizeSearchText(rawTarget);
+    const normalizedQuery = normalizeSearchText(rawQuery);
+    if (!normalizedQuery) return true;
+    if (!normalizedTarget) return false;
+    if (normalizedTarget.includes(normalizedQuery)) return true;
+
+    let queryIndex = 0;
+    for (let index = 0; index < normalizedTarget.length && queryIndex < normalizedQuery.length; index += 1) {
+      if (normalizedTarget[index] === normalizedQuery[queryIndex]) queryIndex += 1;
+    }
+    return queryIndex === normalizedQuery.length;
+  }
+
+  function normalizeAppInputs(inputs) {
+    if (!Array.isArray(inputs)) return [];
+
+    return inputs
+      .filter((item) => item && typeof item === "object")
+      .map((item, index) => {
+        const source = item && typeof item === "object" ? item : {};
+        const key = String(source.key || source.name || `param_${index + 1}`).trim();
+        if (!key) return null;
+
+        return {
+          ...source,
+          key,
+          label: String(source.label || source.name || key).trim(),
+          name: String(source.name || source.label || key).trim(),
+          type: String(source.type || "text").trim() || "text",
+          required: source.required !== false,
+          default: source.default,
+          options: Array.isArray(source.options) ? source.options : undefined
+        };
+      })
+      .filter(Boolean);
+  }
+
+  function resolveAppId(source) {
+    if (!source || typeof source !== "object") return "";
+    const candidates = [
+      source.appId,
+      source.webappId,
+      source.webAppId,
+      source.workflowId,
+      source.workflowID,
+      source.code,
+      source.appid,
+      source.webappid
+    ];
+
+    for (let index = 0; index < candidates.length; index += 1) {
+      const value = String(candidates[index] == null ? "" : candidates[index]).trim();
+      if (!value) continue;
+      if (["null", "undefined"].includes(value.toLowerCase())) continue;
+      return value;
+    }
+
+    return "";
+  }
+
+  function normalizeAppRecord(app, index = 0) {
+    const runtime = modules.runtime;
+    const source = app && typeof app === "object" ? app : {};
+    const now = Date.now();
+    const appId = resolveAppId(source);
+    const id = String(source.id || "").trim() || runtime.createId("app");
+    const fallbackName = `应用 ${index + 1}`;
+    const name = String(source.name || source.title || fallbackName).trim() || fallbackName;
+    const previewImage = String(
+      source.previewImage ||
+      source.thumbnail ||
+      source.preview ||
+      source.cover ||
+      source.coverUrl ||
+      source.image ||
+      source.imageUrl ||
+      source.icon ||
+      ""
+    ).trim();
+
+    return {
+      id,
+      appId,
+      name,
+      description: String(source.description || "").trim(),
+      previewImage,
+      inputs: normalizeAppInputs(source.inputs),
+      createdAt: Number(source.createdAt) > 0 ? Number(source.createdAt) : now,
+      updatedAt: Number(source.updatedAt) > 0 ? Number(source.updatedAt) : now
+    };
+  }
+
+  function normalizeTemplateRecord(template, index = 0) {
+    const runtime = modules.runtime;
+    const source = template && typeof template === "object" ? template : {};
+    const id = String(source.id || "").trim() || runtime.createId("tpl");
+    const title = String(source.title || "").trim();
+    const content = String(source.content == null ? "" : source.content);
+    const categoryId = String(source.categoryId || source.groupId || source.pageId || DEFAULT_TEMPLATE_CATEGORY_ID).trim() || DEFAULT_TEMPLATE_CATEGORY_ID;
+    const now = Date.now();
+    if (!title || !content.trim()) return null;
+
+    return {
+      id,
+      title,
+      content,
+      categoryId,
+      createdAt: Number(source.createdAt) > 0 ? Number(source.createdAt) : now + index,
+      updatedAt: Number(source.updatedAt) > 0 ? Number(source.updatedAt) : now + index
+    };
+  }
+
+  function normalizeTemplateCategoryRecord(category, index = 0) {
+    const source = category && typeof category === "object" ? category : {};
+    const id = String(source.id || source.categoryId || source.key || "").trim() || (index === 0 ? DEFAULT_TEMPLATE_CATEGORY_ID : modules.runtime.createId("tplcat"));
+    const name = String(source.name || source.title || source.label || "").trim() || (id === DEFAULT_TEMPLATE_CATEGORY_ID ? DEFAULT_TEMPLATE_CATEGORY_NAME : `分类 ${index + 1}`);
+    const now = Date.now();
+    return {
+      id,
+      name,
+      createdAt: Number(source.createdAt) > 0 ? Number(source.createdAt) : now + index,
+      updatedAt: Number(source.updatedAt) > 0 ? Number(source.updatedAt) : now + index
+    };
+  }
+
+  function normalizeTemplateCategoryList(categories, templates = []) {
+    const seenIds = new Set();
+    const out = [];
+    const pushCategory = (category, index = out.length) => {
+      const item = normalizeTemplateCategoryRecord(category, index);
+      if (!item) return;
+      if (seenIds.has(item.id)) item.id = modules.runtime.createId("tplcat");
+      seenIds.add(item.id);
+      out.push(item);
+    };
+
+    pushCategory({ id: DEFAULT_TEMPLATE_CATEGORY_ID, name: DEFAULT_TEMPLATE_CATEGORY_NAME }, 0);
+    (Array.isArray(categories) ? categories : []).forEach((item, index) => {
+      const normalized = normalizeTemplateCategoryRecord(item, index + 1);
+      if (normalized.id === DEFAULT_TEMPLATE_CATEGORY_ID) {
+        out[0] = { ...out[0], ...normalized, id: DEFAULT_TEMPLATE_CATEGORY_ID, name: normalized.name || DEFAULT_TEMPLATE_CATEGORY_NAME };
+        return;
+      }
+      if (!seenIds.has(normalized.id)) {
+        seenIds.add(normalized.id);
+        out.push(normalized);
+      }
+    });
+
+    (Array.isArray(templates) ? templates : []).forEach((template) => {
+      const categoryId = String(template && template.categoryId || "").trim();
+      if (!categoryId || seenIds.has(categoryId)) return;
+      pushCategory({ id: categoryId, name: String(template.categoryName || template.group || template.page || "").trim() || "导入分类" }, out.length);
+    });
+
+    return out;
+  }
+
+  function normalizeTemplateList(templates) {
+    const seenIds = new Set();
+    return (Array.isArray(templates) ? templates : [])
+      .map((item, index) => normalizeTemplateRecord(item, index))
+      .filter((item) => {
+        if (!item) return false;
+        if (seenIds.has(item.id)) item.id = modules.runtime.createId("tpl");
+        seenIds.add(item.id);
+        return true;
+      });
+  }
+
+  function normalizeAppList(apps) {
+    return (Array.isArray(apps) ? apps : [])
+      .filter((item) => item && typeof item === "object")
+      .map((item, index) => normalizeAppRecord(item, index))
+      .filter((item) => item.appId);
+  }
+
+  function getAppInputCount(app) {
+    return Array.isArray(app && app.inputs) ? app.inputs.length : 0;
+  }
+
+  function getAppDisplayName(app) {
+    return String((app && (app.name || app.title)) || "未命名应用");
+  }
+
+  function getAppDisplayId(app) {
+    return String((app && (app.appId || app.id)) || "-");
+  }
+
+  function isPromptLikeInput(input) {
+    if (!input || typeof input !== "object") return false;
+    const key = String(input.key || "").toLowerCase();
+    const label = String(input.label || input.name || "").toLowerCase();
+    const fieldType = String(input.fieldType || input.type || "").toLowerCase();
+    const hint = `${key} ${label} ${fieldType}`;
+
+    if (/prompt|negative|positive|hint/.test(hint)) return true;
+    if (/提示词|负向|正向|输入文本|文本输入/.test(hint)) return true;
+    if ((fieldType.includes("text") || fieldType.includes("string")) && /(input|text|string|文本|输入)/.test(hint)) return true;
+    return false;
+  }
+
+  function buildDefaultFormValues(app) {
+    const values = {};
+    const inputs = Array.isArray(app && app.inputs) ? app.inputs : [];
+
+    inputs.forEach((input) => {
+      const key = String(input.key || "").trim();
+      if (!key) return;
+
+      if (input.type === "image" || input.type === "file") {
+        values[key] = null;
+        return;
+      }
+
+      if (input.default != null) {
+        values[key] = input.default;
+        return;
+      }
+
+      if (input.type === "boolean" || input.type === "switch" || input.type === "checkbox") {
+        values[key] = false;
+        return;
+      }
+
+      values[key] = "";
+    });
+
+    return values;
+  }
+
+  modules.state = {
+    STORAGE_KEYS,
+    DEFAULT_AI_OPTIMIZE_APP_ID,
+    DEFAULT_SETTINGS,
+    DEFAULT_TEMPLATE_CATEGORY_ID,
+    DEFAULT_TEMPLATE_CATEGORY_NAME,
+    state,
+    normalizeSettings,
+    normalizeApiProfileRecord,
+    normalizeApiProfileList,
+    getActiveApiProfile,
+    normalizeSearchText,
+    fuzzyMatchText,
+    normalizeAppInputs,
+    resolveAppId,
+    normalizeAppRecord,
+    normalizeAppList,
+    normalizeTemplateRecord,
+    normalizeTemplateCategoryRecord,
+    normalizeTemplateCategoryList,
+    normalizeTemplateList,
+    getAppInputCount,
+    getAppDisplayName,
+    getAppDisplayId,
+    isPromptLikeInput,
+    buildDefaultFormValues
+  };
+})(window);

@@ -1,0 +1,3012 @@
+(function initWorkspaceModule(global) {
+  const modules = (global.PixelRunnerModules = global.PixelRunnerModules || {});
+  const RUN_BUTTON_COOLDOWN_MS = 1500;
+  const TASK_CARD_LIMIT = 24;
+  const TASK_TRACKING_INTERVAL_MS = 15000;
+  const TASK_TRACKING_MAX_TEMP_FAILURES = 6;
+  const AUTO_PLACEMENT_MAX_TEMP_FAILURES = 8;
+  const RUNNINGHUB_TASK_DETAIL_URL = "https://www.runninghub.cn/bill-task";
+  const MODAL_CLOSE_ANIMATION_MS = 180;
+  let runButtonCooldownUntil = 0;
+  let taskTickerHandle = 0;
+  let accountRefreshTimer = 0;
+  let accountSettlementChain = Promise.resolve(null);
+  let autoPlacementRetryTimer = 0;
+  let autoPlacementProcessing = false;
+  const taskTrackingTimers = new Map();
+  const taskTrackingFailureCounts = new Map();
+  const pendingAutoPlacements = new Map();
+
+  function hasVisibleModal() {
+    return Boolean(document.querySelector(".overlay-modal.is-open, .overlay-modal.is-closing"));
+  }
+
+  function setModalOpen(modalId, open) {
+    const modal = modules.runtime.getById(modalId);
+    if (!modal) return;
+    const shouldOpen = Boolean(open);
+    if (modal._pixelRunnerCloseTimer) {
+      window.clearTimeout(modal._pixelRunnerCloseTimer);
+      modal._pixelRunnerCloseTimer = 0;
+    }
+    if (shouldOpen) {
+      modal.classList.remove("is-closing");
+      modal.classList.add("is-open");
+      document.body.classList.add("modal-open");
+      return;
+    }
+    if (!modal.classList.contains("is-open")) {
+      modal.classList.remove("is-closing");
+      document.body.classList.toggle("modal-open", hasVisibleModal());
+      return;
+    }
+    modal.classList.remove("is-open");
+    modal.classList.add("is-closing");
+    document.body.classList.toggle("modal-open", hasVisibleModal());
+    modal._pixelRunnerCloseTimer = window.setTimeout(() => {
+      modal.classList.remove("is-closing");
+      modal._pixelRunnerCloseTimer = 0;
+      document.body.classList.toggle("modal-open", hasVisibleModal());
+    }, MODAL_CLOSE_ANIMATION_MS);
+  }
+
+  function isImageInput(input) {
+    const type = String((input && input.type) || "").trim().toLowerCase();
+    return type === "image" || type === "file";
+  }
+
+  function getNumericInputKind(input, rawValue = undefined) {
+    if (!input || typeof input !== "object") return "";
+    const typeMarker = String((input.type || input.fieldType) || "").trim().toLowerCase();
+    if (!typeMarker) return "";
+    if (/(^|[^a-z])(int|integer)([^a-z]|$)/.test(typeMarker)) return "int";
+    if (/(^|[^a-z])(float|double|decimal)([^a-z]|$)/.test(typeMarker)) return "float";
+    if (typeMarker !== "number") return "";
+
+    const precision = Number(input.precision ?? input.decimals);
+    if (Number.isFinite(precision)) return precision > 0 ? "float" : "int";
+
+    const explicitStep = Number(input.step);
+    if (Number.isFinite(explicitStep) && explicitStep > 0) {
+      return Number.isInteger(explicitStep) ? "int" : "float";
+    }
+
+    const numericCandidates = [rawValue, input.default, input.min, input.max];
+    if (numericCandidates.some((candidate) => {
+      const num = Number(candidate);
+      return Number.isFinite(num) && !Number.isInteger(num);
+    })) {
+      return "float";
+    }
+
+    return "int";
+  }
+
+  function isNumericInput(input, rawValue = undefined) {
+    return Boolean(getNumericInputKind(input, rawValue));
+  }
+
+  function isFloatNumericInput(input, rawValue = undefined) {
+    const kind = getNumericInputKind(input, rawValue);
+    return kind === "float";
+  }
+
+  function isIntegerNumericInput(input, rawValue = undefined) {
+    const kind = getNumericInputKind(input, rawValue);
+    return kind === "int";
+  }
+
+  function isNumericInputInterimValue(value) {
+    const text = String(value ?? "").trim();
+    return text === "" || /^[+-]$/.test(text) || /^[+-]?\.$/.test(text) || /^[+-]?\d+\.$/.test(text);
+  }
+
+  function normalizeNumericValue(input, rawValue) {
+    const kind = getNumericInputKind(input, rawValue);
+    if (!kind) return rawValue;
+    if (typeof rawValue === "number") {
+      if (!Number.isFinite(rawValue)) return "";
+      return kind === "int" ? Math.round(rawValue) : rawValue;
+    }
+
+    const text = String(rawValue ?? "").trim();
+    if (!text) return "";
+    if (isNumericInputInterimValue(text)) return text;
+    const numericValue = Number(text);
+    if (!Number.isFinite(numericValue)) return text;
+    return kind === "int" ? Math.round(numericValue) : numericValue;
+  }
+
+  function formatNumericInputValue(input, rawValue) {
+    const normalizedValue = normalizeNumericValue(input, rawValue);
+    if (normalizedValue === "" || isNumericInputInterimValue(normalizedValue)) {
+      return String(normalizedValue ?? "");
+    }
+    if (typeof normalizedValue === "number") {
+      return isFloatNumericInput(input, rawValue) ? String(normalizedValue) : String(normalizedValue);
+    }
+    const parsed = Number(normalizedValue);
+    if (!Number.isFinite(parsed)) return String(normalizedValue ?? "");
+    return isFloatNumericInput(input, rawValue) ? String(parsed) : String(Math.round(parsed));
+  }
+
+  function getNumericInputStep(input, rawValue = undefined) {
+    const explicitStep = Number(input && input.step);
+    if (Number.isFinite(explicitStep) && explicitStep > 0) return explicitStep;
+    return isFloatNumericInput(input, rawValue) ? 0.1 : 1;
+  }
+
+  function getNormalizedFieldValue(input, rawValue) {
+    if (isImageInput(input)) return rawValue;
+    if (isNumericInput(input)) return normalizeNumericValue(input, rawValue);
+    if (input && (input.type === "boolean" || input.type === "switch" || input.type === "checkbox")) {
+      return Boolean(rawValue);
+    }
+    return rawValue;
+  }
+
+  function isPromptField(input) {
+    return modules.state.isPromptLikeInput(input) && !isImageInput(input);
+  }
+
+  function isPrimaryPromptField(input) {
+    if (!isPromptField(input) || !modules.aiOptimize || typeof modules.aiOptimize.getPrimaryPromptInput !== "function") {
+      return false;
+    }
+    const primaryPrompt = modules.aiOptimize.getPrimaryPromptInput(modules.state.state.currentApp);
+    return Boolean(primaryPrompt && String(primaryPrompt.key || "") === String((input && input.key) || ""));
+  }
+
+  function hasImageAsset(asset) {
+    return Boolean(
+      asset &&
+        typeof asset === "object" &&
+        (
+          ((asset.dataUrl || "").trim() ||
+            (asset.base64 || "").trim() ||
+            (asset.url || "").trim() ||
+            (asset.uploadDataUrl || "").trim() ||
+            (asset.uploadBase64 || "").trim())
+        )
+    );
+  }
+
+  function hasImageFieldValue(value) {
+    if (hasImageAsset(value)) return true;
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) return true;
+    if (typeof value === "string") {
+      const text = value.trim();
+      return Boolean(text && (/^https?:\/\//i.test(text) || /^data:[^;,]+;base64,/i.test(text)));
+    }
+    if (value && typeof value === "object") {
+      return Boolean(
+        (typeof value.dataUrl === "string" && value.dataUrl.trim()) ||
+        (typeof value.base64 === "string" && value.base64.trim()) ||
+        (typeof value.url === "string" && value.url.trim())
+      );
+    }
+    return false;
+  }
+
+  function findImageInputs(app) {
+    return (Array.isArray(app && app.inputs) ? app.inputs : []).filter(isImageInput);
+  }
+
+  function getResultDefaultLayerName() {
+    const state = modules.state.state;
+    const appName = String((state.lastResult && state.lastResult.appName) || (state.currentApp && state.currentApp.name) || "Result").trim();
+    return `PixelRunner - ${appName}`;
+  }
+
+  function formatSelectionLabel(selectionBounds) {
+    if (!selectionBounds) return "整张文档";
+    const width = Math.max(0, Number(selectionBounds.right) - Number(selectionBounds.left));
+    const height = Math.max(0, Number(selectionBounds.bottom) - Number(selectionBounds.top));
+    return `${Math.round(width)}x${Math.round(height)}`;
+  }
+
+  function formatDocumentLabel(docInfo) {
+    if (!docInfo || !docInfo.hasActiveDocument) return "无活动文档";
+    const title = String(docInfo.title || "Untitled");
+    const documentId = Number(docInfo.documentId) || 0;
+    const sizeText =
+      Number.isFinite(Number(docInfo.width)) && Number.isFinite(Number(docInfo.height))
+        ? ` ${Math.round(Number(docInfo.width))}x${Math.round(Number(docInfo.height))}`
+        : "";
+    return `${title} (#${documentId})${sizeText}`;
+  }
+
+  function cloneSelectionBounds(bounds) {
+    if (!bounds || typeof bounds !== "object") return null;
+    const left = Number(bounds.left);
+    const top = Number(bounds.top);
+    const right = Number(bounds.right);
+    const bottom = Number(bounds.bottom);
+    if (![left, top, right, bottom].every(Number.isFinite)) return null;
+    if (right <= left || bottom <= top) return null;
+    return { left, top, right, bottom };
+  }
+
+  function cloneDocumentInfo(docInfo) {
+    if (!docInfo || typeof docInfo !== "object") return null;
+    return {
+      ...docInfo,
+      selectionBounds: cloneSelectionBounds(docInfo.selectionBounds)
+    };
+  }
+
+  function getDocumentCanvasBounds(docInfo) {
+    if (!docInfo || typeof docInfo !== "object") return null;
+    const width = Number(docInfo.width);
+    const height = Number(docInfo.height);
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null;
+    return {
+      left: 0,
+      top: 0,
+      right: width,
+      bottom: height
+    };
+  }
+
+  function getImageCaptureSettings() {
+    const state = modules.state.state;
+    const maxDimensionInput = modules.runtime.getById("imageCaptureMaxDimension");
+    const qualityInput = modules.runtime.getById("imageCaptureQuality");
+    if (maxDimensionInput) {
+      state.imageCapture.maxDimension = Math.max(256, Math.min(4096, Math.floor(Number(maxDimensionInput.value) || 1536)));
+    }
+    if (qualityInput) {
+      state.imageCapture.quality = Math.max(20, Math.min(100, Math.floor(Number(qualityInput.value) || 82)));
+    }
+    return {
+      maxDimension: state.imageCapture.maxDimension,
+      quality: state.imageCapture.quality
+    };
+  }
+
+  function cloneCaptureAsset(asset) {
+    if (!hasImageAsset(asset)) return null;
+    return {
+      assetId: String(asset.assetId || ""),
+      capturedAt: Number(asset.capturedAt) || 0,
+      capturedFromSelection: Boolean(asset.capturedFromSelection),
+      kind: String(asset.kind || "captured-document-image"),
+      source: String(asset.source || "photoshop-document"),
+      documentId: Number(asset.documentId) || null,
+      document: cloneDocumentInfo(asset.document),
+      selectionBounds: cloneSelectionBounds(asset.selectionBounds),
+      width: Number(asset.width) || null,
+      height: Number(asset.height) || null,
+      originalWidth: Number(asset.originalWidth) || null,
+      originalHeight: Number(asset.originalHeight) || null,
+      quality: Number(asset.quality) || null,
+      maxDimension: Number(asset.maxDimension) || null,
+      mimeType: String(asset.mimeType || "image/jpeg"),
+      dataUrl: String(asset.dataUrl || ""),
+      base64: String(asset.base64 || ""),
+      url: String(asset.url || ""),
+      uploadMimeType: String(asset.uploadMimeType || asset.mimeType || "image/jpeg"),
+      uploadDataUrl: String(asset.uploadDataUrl || ""),
+      uploadBase64: String(asset.uploadBase64 || ""),
+      uploadBytes: Number(asset.uploadBytes) || null,
+      uploadWidth: Number(asset.uploadWidth) || null,
+      uploadHeight: Number(asset.uploadHeight) || null,
+      uploadQuality: Number(asset.uploadQuality) || null,
+      uploadTargetBytes: Number(asset.uploadTargetBytes) || null,
+      uploadHardLimitBytes: Number(asset.uploadHardLimitBytes) || null,
+      compressionAttempts: Array.isArray(asset.compressionAttempts)
+        ? asset.compressionAttempts.map((attempt) => ({
+            quality: Number(attempt && attempt.quality) || null,
+            bytes: Number(attempt && attempt.bytes) || null,
+            width: Number(attempt && attempt.width) || null,
+            height: Number(attempt && attempt.height) || null
+          }))
+        : []
+    };
+  }
+
+  function getImageAssetPreviewSrc(asset) {
+    if (!asset || typeof asset !== "object") return "";
+    const dataUrl = String(asset.dataUrl || "").trim();
+    if (dataUrl) return dataUrl;
+    const base64 = String(asset.base64 || "").trim();
+    if (base64) {
+      const mimeType = String(asset.mimeType || "image/jpeg").trim() || "image/jpeg";
+      return `data:${mimeType};base64,${base64}`;
+    }
+    const uploadDataUrl = String(asset.uploadDataUrl || "").trim();
+    if (uploadDataUrl) return uploadDataUrl;
+    const uploadBase64 = String(asset.uploadBase64 || "").trim();
+    if (uploadBase64) {
+      const uploadMimeType = String(asset.uploadMimeType || asset.mimeType || "image/jpeg").trim() || "image/jpeg";
+      return `data:${uploadMimeType};base64,${uploadBase64}`;
+    }
+    return String(asset.url || "").trim();
+  }
+
+  function buildImageInputPayloadValue(asset) {
+    if (!asset || typeof asset !== "object") return asset;
+    const uploadDataUrl = String(asset.uploadDataUrl || "").trim();
+    const uploadBase64 = String(asset.uploadBase64 || "").trim();
+    const uploadMimeType = String(asset.uploadMimeType || asset.mimeType || "image/jpeg").trim() || "image/jpeg";
+    const previewDataUrl = String(asset.dataUrl || "").trim();
+    const previewBase64 = String(asset.base64 || "").trim();
+    const payloadValue = {
+      dataUrl: uploadDataUrl || previewDataUrl,
+      base64: uploadBase64 || previewBase64,
+      url: String(asset.url || "").trim(),
+      mimeType: uploadMimeType,
+      width: Number(asset.uploadWidth) || Number(asset.originalWidth) || Number(asset.width) || null,
+      height: Number(asset.uploadHeight) || Number(asset.originalHeight) || Number(asset.height) || null,
+      bytes: Number(asset.uploadBytes) || null,
+      quality: Number(asset.uploadQuality) || null
+    };
+    return payloadValue;
+  }
+
+  function getImageInputLabel(input) {
+    return String((input && (input.label || input.name || input.key)) || "").trim();
+  }
+
+  function getImageInputMarker(input) {
+    return `${(input && input.key) || ""} ${(input && input.label) || ""} ${(input && input.name) || ""} ${(input && input.fieldName) || ""}`
+      .toLowerCase();
+  }
+
+  function getImageInputRole(input) {
+    return String((input && input.role) || "").trim().toLowerCase();
+  }
+
+  function getImageInputEmptyBehavior(input) {
+    return String((input && (input.emptyBehavior || input.emptyBehaviour || input.emptyPolicy || input.onEmpty)) || "")
+      .trim()
+      .toLowerCase();
+  }
+
+  function isMainImageInput(input) {
+    return getImageInputRole(input) === "primary" || /(主图|主输入|原图|底图|主体图|main|primary|source|base)/i.test(getImageInputMarker(input));
+  }
+
+  function isControlImageInput(input) {
+    return /(遮罩|蒙版|控制图|姿态|深度|法线|线稿|边缘|mask|control|pose|depth|normal|canny|edge|lineart|scribble|sketch|seg|segmentation|openpose)/i.test(getImageInputMarker(input));
+  }
+
+  function shouldAutoFillImageInput(input) {
+    if (!input || isMainImageInput(input)) return false;
+    const emptyBehavior = getImageInputEmptyBehavior(input);
+    if (/^(copyprimary|copy-primary|copy_primary)$/.test(emptyBehavior)) return true;
+    if (emptyBehavior === "skip" || emptyBehavior === "require" || isControlImageInput(input)) return false;
+    if (["reference", "secondary", "style"].includes(getImageInputRole(input))) return true;
+    return /(参考|副图|辅图|风格图|参照|reference|ref|secondary|second|image2|img2|style)/i.test(getImageInputMarker(input));
+  }
+
+  function getImageInputPrimaryScore(input, index = 0) {
+    const marker = getImageInputMarker(input);
+    let score = 0;
+    if (isMainImageInput(input)) score += 80;
+    if (isControlImageInput(input)) score -= 80;
+    if (/(参考|副图|辅图|风格图|ref|reference|style)/i.test(marker)) score -= 40;
+    if (input && input.required) score += 8;
+    return score - index * 0.01;
+  }
+
+  function cloneImageFieldValue(value) {
+    if (!hasImageFieldValue(value)) return null;
+    if (value instanceof ArrayBuffer) return value.slice(0);
+    if (ArrayBuffer.isView(value)) {
+      return value.buffer.slice(value.byteOffset, value.byteOffset + value.byteLength);
+    }
+    if (hasImageAsset(value)) return cloneCaptureAsset(value);
+    if (Array.isArray(value)) return value.slice();
+    if (value && typeof value === "object") {
+      return {
+        ...value
+      };
+    }
+    return value;
+  }
+
+  function getAutoFillPrimaryImageInput(imageInputs, values) {
+    const mainInputs = imageInputs.filter(isMainImageInput);
+    const sourceInputs = mainInputs.length ? mainInputs : imageInputs;
+    const ranked = sourceInputs
+      .map((input, index) => ({
+        input,
+        index,
+        key: String((input && input.key) || "").trim(),
+        score: getImageInputPrimaryScore(input, index)
+      }))
+      .filter((item) => item.key && hasImageFieldValue(values[item.key]))
+      .filter((item) => mainInputs.length || item.score >= 0)
+      .sort((a, b) => b.score - a.score || a.index - b.index);
+    return ranked.length ? ranked[0].input : null;
+  }
+
+  function applyAutoFillEmptyImageInputs(app, formValues, options = {}) {
+    const settings = modules.state.state.settings || modules.state.DEFAULT_SETTINGS;
+
+    const inputs = Array.isArray(app && app.inputs) ? app.inputs : [];
+    const imageInputs = inputs.filter(isImageInput);
+    if (imageInputs.length < 2) return formValues;
+
+    const sourceValues = formValues && typeof formValues === "object" ? formValues : {};
+    const primaryInput = getAutoFillPrimaryImageInput(imageInputs, sourceValues);
+    if (!primaryInput) return formValues;
+
+    const primaryKey = String(primaryInput.key || "").trim();
+    const primaryValue = sourceValues[primaryKey];
+    const filledLabels = [];
+    const nextValues = { ...sourceValues };
+
+    imageInputs.forEach((input) => {
+      const key = String((input && input.key) || "").trim();
+      if (!key || key === primaryKey) return;
+      const explicitCopyPrimary = /^(copyprimary|copy-primary|copy_primary)$/.test(getImageInputEmptyBehavior(input));
+      if (!explicitCopyPrimary && settings.autoFillEmptyImageInputs !== true) return;
+      if (!shouldAutoFillImageInput(input)) return;
+      if (hasImageFieldValue(nextValues[key])) return;
+      const cloned = cloneImageFieldValue(primaryValue);
+      if (!hasImageFieldValue(cloned)) return;
+      nextValues[key] = cloned;
+      filledLabels.push(getImageInputLabel(input) || key);
+    });
+
+    if (filledLabels.length === 0) return formValues;
+
+    const primaryLabel = getImageInputLabel(primaryInput) || primaryKey;
+    if (options.mutateState) {
+      modules.state.state.formValues = {
+        ...modules.state.state.formValues,
+        ...nextValues
+      };
+      renderWorkspace();
+    }
+    if (!options.quiet && modules.ui && typeof modules.ui.logToWorkspace === "function") {
+      modules.ui.logToWorkspace(
+        `已自动复用“${primaryLabel}”补齐空图片输入：${filledLabels.join("、")}。`,
+        "info"
+      );
+    }
+
+    return nextValues;
+  }
+
+  function normalizePayloadInputs(app, formValues) {
+    const inputs = Array.isArray(app && app.inputs) ? app.inputs : [];
+    const source = applyAutoFillEmptyImageInputs(app, formValues);
+    const out = { ...source };
+    inputs.forEach((input) => {
+      const key = String((input && input.key) || "").trim();
+      if (!key || !(key in out)) return;
+      if (!isImageInput(input)) return;
+      out[key] = buildImageInputPayloadValue(out[key]);
+    });
+    inputs.forEach((input) => {
+      if (!isNumericInput(input)) return;
+      const key = String((input && input.key) || "").trim();
+      if (!key || !(key in out)) return;
+      out[key] = normalizeNumericValue(input, out[key]);
+    });
+    return out;
+  }
+
+  function createCaptureAssetId() {
+    return `capture-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function getCaptureAssets() {
+    return Array.isArray(modules.state.state.imageCapture.assets)
+      ? modules.state.state.imageCapture.assets.filter(hasImageAsset)
+      : [];
+  }
+
+  function pushCapturedAsset(asset) {
+    const state = modules.state.state;
+    const nextAsset = cloneCaptureAsset({
+      ...asset,
+      assetId: asset && asset.assetId ? asset.assetId : createCaptureAssetId(),
+      capturedAt: Number(asset && asset.capturedAt) > 0 ? Number(asset.capturedAt) : Date.now()
+    });
+    if (!nextAsset) return null;
+    state.imageCapture.assets = [
+      nextAsset,
+      ...getCaptureAssets().filter((item) => String(item.assetId || "") !== String(nextAsset.assetId || ""))
+    ].slice(0, 12);
+    state.imageCapture.selectedAssetId = String(nextAsset.assetId || "");
+    state.imageCapture.asset = nextAsset;
+    return nextAsset;
+  }
+
+  function clearImageInputValue(key) {
+    modules.state.state.formValues[key] = null;
+    renderWorkspace();
+  }
+
+  function logImageCaptureTrace(message, data = null) {
+    const detail = data && typeof data === "object" ? ` ${JSON.stringify(data)}` : "";
+    modules.ui.logToWorkspace(`[图像捕获] ${message}${detail}`, "info");
+  }
+
+  async function captureAndAssignToInput(key) {
+    logImageCaptureTrace("开始写入字段", { key });
+    const asset = await captureCurrentDocumentImage();
+    modules.state.state.formValues[key] = cloneCaptureAsset(asset);
+    logImageCaptureTrace("字段写入完成", {
+      key,
+      width: asset && asset.width ? asset.width : null,
+      height: asset && asset.height ? asset.height : null,
+      capturedFromSelection: Boolean(asset && asset.capturedFromSelection)
+    });
+    renderWorkspace();
+    return asset;
+  }
+
+  function renderImageInputArea() {
+    const runtime = modules.runtime;
+    const state = modules.state.state;
+    const imageInputContainer = runtime.getById("imageInputContainer");
+    if (!imageInputContainer) return;
+
+    const imageInputs = findImageInputs(state.currentApp);
+    imageInputContainer.hidden = true;
+    if (state.workspaceMode === "quick" || !state.currentApp) {
+      imageInputContainer.innerHTML = "";
+      return;
+    }
+
+    if (imageInputs.length === 0) {
+      imageInputContainer.innerHTML = "";
+      imageInputContainer.hidden = true;
+      return;
+    }
+
+    imageInputContainer.innerHTML = "";
+  }
+
+  function renderImageField(input) {
+    const runtime = modules.runtime;
+    const state = modules.state.state;
+    const key = String(input.key || "").trim();
+    const label = runtime.escapeHtml(input.label || input.name || key);
+    const asset = state.formValues[key];
+    const hasAssignedAsset = hasImageAsset(asset);
+    const previewSrc = getImageAssetPreviewSrc(asset);
+    const captureLabel = hasAssignedAsset ? "重新捕获" : "捕获图像";
+    const captureSource = hasAssignedAsset
+      ? (asset.capturedFromSelection ? "来源：Photoshop 当前选区" : "来源：Photoshop 当前文档")
+      : "点击此区域直接捕获图像";
+    const captureMeta = hasAssignedAsset
+      ? [
+          `${asset.originalWidth || asset.width || "-"}x${asset.originalHeight || asset.height || "-"}`,
+          asset.uploadBytes ? `${(asset.uploadBytes / (1024 * 1024)).toFixed(2)}MB` : "",
+          asset.uploadQuality ? `Q${asset.uploadQuality}` : ""
+        ].filter(Boolean).join(" · ")
+      : "";
+    const requiredMark = input.required ? '<span class="field-required">*</span>' : "";
+
+    return `
+      <div class="field dynamic-field image-field">
+        <div class="image-binding-card image-capture-field-card" data-action="capture-field-image" data-form-key="${runtime.escapeHtml(key)}">
+          <div class="image-capture-stage ${hasAssignedAsset ? "image-capture-stage-filled" : "image-capture-stage-empty"}">
+            <div class="image-capture-stage-corners">
+              <span class="image-capture-corner-label">${label}${requiredMark}</span>
+              <button class="mini-btn image-capture-clear-btn" type="button" data-action="clear-captured-image" data-form-key="${runtime.escapeHtml(key)}" ${hasAssignedAsset ? "" : "disabled"}>清空</button>
+            </div>
+            ${
+              hasAssignedAsset && previewSrc
+                ? `<div class="image-capture-preview"><img src="${runtime.escapeHtml(previewSrc)}" alt="${label}" /></div>`
+                : `
+                  <div class="image-capture-stage-empty-inner">
+                    <div class="image-capture-stage-icon">↑</div>
+                    <div class="image-capture-stage-text">点击捕获</div>
+                  </div>
+                `
+            }
+            <div class="inline-actions image-capture-stage-actions">
+              <button class="mini-btn image-capture-primary-btn" type="button" data-action="capture-field-image" data-form-key="${runtime.escapeHtml(key)}">${captureLabel}</button>
+            </div>
+          </div>
+          <div class="image-capture-stage-note">${runtime.escapeHtml(captureSource)}${captureMeta ? ` · ${runtime.escapeHtml(captureMeta)}` : ""}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderPromptHint(value) {
+    const text = String(value || "");
+    const length = modules.templates.getTextLength(text);
+    const tail = modules.templates.getTailPreview(text, 24);
+    return `<div class="prompt-length-hint ${length >= modules.templates.PROMPT_WARN_CHARS ? "is-warning" : ""}">长度 ${modules.runtime.escapeHtml(String(length))} 字符 | 末尾预览 ${modules.runtime.escapeHtml(tail)}</div>`;
+  }
+
+  function renderAppMeta(app) {
+    const runtime = modules.runtime;
+    if (!app) return '<div class="workspace-app-placeholder">请先点击右侧切换应用</div>';
+    return `<div class="workspace-app-summary"><div class="workspace-app-name">${runtime.escapeHtml(modules.state.getAppDisplayName(app))}</div></div>`;
+  }
+
+  function renderQuickModeMeta() {
+    const count = Array.isArray(modules.state.state.quickEntries) ? modules.state.state.quickEntries.length : 0;
+    const concurrencyLabel = formatConcurrencyLabel(getActiveRunningTasks().length, getMaxConcurrentTasks());
+    return `<div class="workspace-app-summary workspace-quick-summary"><div class="workspace-app-name">快捷入口</div><span class="workspace-quick-count">已保存 ${modules.runtime.escapeHtml(String(count))} 个 · 并行 ${modules.runtime.escapeHtml(concurrencyLabel)}</span></div>`;
+  }
+
+  function getRunningTasks() {
+    return Array.isArray(modules.state.state.runningTasks)
+      ? modules.state.state.runningTasks.filter((item) => item && item.taskId)
+      : [];
+  }
+
+  function isTaskTerminalStatus(status) {
+    const normalized = String(status || "").trim().toLowerCase();
+    return ["succeeded", "success", "done", "failed", "error", "cancelled", "canceled"].includes(normalized);
+  }
+
+  function isTaskCancellable(task) {
+    if (!task || typeof task !== "object") return false;
+    if (isTaskTerminalStatus(task.status)) return false;
+    if (["placing", "downloading"].includes(String(task.status || "").trim().toLowerCase())) return false;
+    return Boolean(String(task.remoteTaskId || task.taskId || "").trim()) && String(task.status || "").trim().toLowerCase() !== "submitting";
+  }
+
+  function isTaskDeletable(task) {
+    return Boolean(task && typeof task === "object" && isTaskTerminalStatus(task.status));
+  }
+
+  function getTaskRemoteId(task) {
+    if (!task || typeof task !== "object") return "";
+    return String(task.remoteTaskId || task.taskId || "").trim();
+  }
+
+  function isLocalTaskId(taskId) {
+    return /^local-/i.test(String(taskId || "").trim());
+  }
+
+  function compactTaskMessage(value, maxLength = 500) {
+    return String(value || "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, Math.max(80, Number(maxLength) || 500));
+  }
+
+  function isGenericTaskFailureMessage(message) {
+    const text = compactTaskMessage(message, 160).toLowerCase().replace(/[。.!]+$/g, "");
+    if (!text) return false;
+    if (getTaskStatusErrorCode(text.toUpperCase())) return true;
+    if (/返回任务状态异常|任务响应信息/.test(text)) return true;
+    if (/^request failed(?: \(http \d+\))?$/.test(text)) return true;
+    if (/^http \d+(?: request failed)?$/.test(text)) return true;
+    return [
+      "api task error",
+      "api error",
+      "task failed",
+      "task failure",
+      "request failed",
+      "failed",
+      "failure",
+      "error",
+      "unknown error",
+      "任务失败",
+      "任务执行失败",
+      "执行失败",
+      "请求失败",
+      "未知错误"
+    ].includes(text);
+  }
+
+  function isContentPolicyTaskMessage(message) {
+    const text = compactTaskMessage(message, 800).toLowerCase();
+    if (!text) return false;
+    return /(content\s*(policy|safety|moderation|filter)|policy\s*(violation|violated|reject|rejected|refusal)|safety\s*(policy|system|filter|check)|moderation|review failed|audit failed|not pass(?:ed)? (?:the )?(?:review|audit)|sensitive|inappropriate|nsfw|porn|sexual|violence|violent|harmful|unsafe|prohibited|blocked|banned|abuse|violation|violates|审核|审查|内容安全|安全策略|内容政策|敏感|违规|违禁|不合规|风控|拒绝|拦截)/i.test(text);
+  }
+
+  function isBalanceTaskMessage(message) {
+    return /(insufficient|not enough|lack of|balance|quota|credit|recharge|余额不足|欠费|额度不足|点数不足|充值)/i.test(String(message || ""));
+  }
+
+  function isAuthTaskMessage(message) {
+    const text = String(message || "");
+    if (getTaskStatusErrorCode(text)) return false;
+    return /(api\s*key|apikey|unauthorized|forbidden|invalid token|access denied|permission|鉴权|认证|授权|无权限|密钥|令牌)/i.test(text);
+  }
+
+  function isTaskStatusErrorCode(message) {
+    const text = String(message || "").trim();
+    if (!text) return false;
+    return /^[A-Z0-9_]*TASK_STATUS_ERROR[A-Z0-9_]*$/.test(text) || /^[A-Z0-9_]*(?:STATUS|TASK)_ERROR[A-Z0-9_]*$/.test(text);
+  }
+
+  function getTaskStatusErrorCode(message) {
+    const text = String(message || "").toUpperCase();
+    const match = text.match(/\b[A-Z0-9_]*TASK_STATUS_ERROR[A-Z0-9_]*\b/) || text.match(/\b[A-Z0-9_]*(?:STATUS|TASK)_ERROR[A-Z0-9_]*\b/);
+    return match ? match[0] : "";
+  }
+
+  function getTaskMessageHttpStatus(message) {
+    const match = String(message || "").match(/\b(?:http\s*)?([1-5]\d\d)\b/i);
+    if (!match) return 0;
+    const code = Number(match[1]);
+    return Number.isFinite(code) ? code : 0;
+  }
+
+  function buildTaskRawSuffix(rawMessage, normalizedText = "") {
+    const raw = compactTaskMessage(rawMessage, 260);
+    if (!raw) return "";
+    if (normalizedText && normalizedText.includes(raw)) return "";
+    return `（云端返回：${raw}）`;
+  }
+
+  function isNormalizedTaskFailureMessage(message) {
+    return /^(内容未通过审核|请求内容可能触发|云端拒绝了本次任务|(?:RunningHub|GRS) (?:返回任务状态异常|账户余额|鉴权失败|拒绝了本次请求|请求过于频繁|云端服务暂时异常|任务等待超时|任务执行失败))/.test(
+      String(message || "").trim()
+    );
+  }
+
+  function normalizeTaskFailureMessage(message, task = null) {
+    const providerLabel = "RunningHub";
+    const raw = compactTaskMessage(message, 500);
+    const httpStatus = getTaskMessageHttpStatus(raw);
+    const taskStatusErrorCode = getTaskStatusErrorCode(raw);
+    if (taskStatusErrorCode) {
+      return `${providerLabel} 返回任务状态异常，请点击“详情”进入任务页面，在“任务响应信息”中查看具体失败原因。（状态：${taskStatusErrorCode}）`;
+    }
+    if (isNormalizedTaskFailureMessage(raw)) return raw;
+    if (!raw) return `${providerLabel} 任务执行失败，平台未返回具体原因。请检查提示词、输入图片和配置后重试。`;
+    if (/^任务已取消[。.]?$/.test(raw) || /task polling cancelled|cancelled|canceled/i.test(raw)) return "任务已取消。";
+    if (isContentPolicyTaskMessage(raw)) {
+      const messageText = "内容未通过审核，请调整提示词或输入图片后重试。请求内容可能触发平台内容政策或安全策略。";
+      return `${messageText}${buildTaskRawSuffix(raw, messageText)}`;
+    }
+    if (isBalanceTaskMessage(raw)) {
+      const messageText = `${providerLabel} 账户余额或额度不足，请充值或检查额度后重试。`;
+      return `${messageText}${buildTaskRawSuffix(raw, messageText)}`;
+    }
+    if (isAuthTaskMessage(raw) || httpStatus === 401) {
+      const messageText = `${providerLabel} 鉴权失败，请检查 API Key、账号权限或登录状态后重试。`;
+      return `${messageText}${buildTaskRawSuffix(raw, messageText)}`;
+    }
+    if (httpStatus === 403) {
+      const messageText = `${providerLabel} 拒绝了本次请求，请检查账号权限、应用权限或内容安全策略。`;
+      return `${messageText}${buildTaskRawSuffix(raw, messageText)}`;
+    }
+    if (httpStatus === 429) {
+      const messageText = `${providerLabel} 请求过于频繁或额度受限，请稍后再试。`;
+      return `${messageText}${buildTaskRawSuffix(raw, messageText)}`;
+    }
+    if (httpStatus >= 500) {
+      const messageText = `${providerLabel} 云端服务暂时异常，请稍后重试。`;
+      return `${messageText}${buildTaskRawSuffix(raw, messageText)}`;
+    }
+    if (/timeout|timed out|超时/i.test(raw)) {
+      const messageText = `${providerLabel} 任务等待超时，插件未能在本地等待时间内确认最终结果。`;
+      return `${messageText}${buildTaskRawSuffix(raw, messageText)}`;
+    }
+    if (isGenericTaskFailureMessage(raw)) {
+      const messageText = `${providerLabel} 任务执行失败，平台未返回更具体原因。请检查提示词、输入图片和配置后重试。`;
+      return `${messageText}${buildTaskRawSuffix(raw, messageText)}`;
+    }
+    if (/[\u4e00-\u9fff]/.test(raw)) return raw;
+    return `${providerLabel} 任务执行失败：${raw}`;
+  }
+
+  function getTaskActionUrl(task) {
+    if (!task || typeof task !== "object") return "";
+    const explicitUrl = String(task.detailUrl || task.taskDetailUrl || task.recordUrl || "").trim();
+    if (/^https?:\/\//i.test(explicitUrl)) return explicitUrl;
+    return RUNNINGHUB_TASK_DETAIL_URL;
+  }
+
+  function canOpenTaskAction(task) {
+    const remoteTaskId = getTaskRemoteId(task);
+    return Boolean(remoteTaskId && !isLocalTaskId(remoteTaskId) && getTaskActionUrl(task));
+  }
+
+  function getTaskActionLabel(task) {
+    return "详情";
+  }
+
+  function getTaskActionTitle(task) {
+    if (!task || typeof task !== "object") return "打开详情";
+    return "打开 RunningHub 任务详情";
+  }
+
+  function getTaskActionTargetName(task) {
+    if (!task || typeof task !== "object") return "任务详情";
+    return "RunningHub 任务详情";
+  }
+
+  function getActiveRunningTasks() {
+    return getRunningTasks().filter((task) => !isTaskTerminalStatus(task.status));
+  }
+
+  function getMaxConcurrentTasks() {
+    return Math.max(1, Number(modules.state.state.settings.maxConcurrentTasks) || modules.state.DEFAULT_SETTINGS.maxConcurrentTasks || 3);
+  }
+
+  function formatConcurrencyLabel(activeCount = getActiveRunningTasks().length, maxConcurrentTasks = getMaxConcurrentTasks()) {
+    return `${Math.max(0, Number(activeCount) || 0)}/${Math.max(1, Number(maxConcurrentTasks) || 1)}`;
+  }
+
+  function isRunCooldownActive() {
+    return Date.now() < runButtonCooldownUntil;
+  }
+
+  function formatTaskDuration(ms) {
+    const totalSeconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const seconds = totalSeconds % 60;
+    if (hours > 0) return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+    return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+  }
+
+  function getTaskElapsedMs(task) {
+    if (!task || typeof task !== "object") return 0;
+    const startedAt = Number(task.submittedAt || task.createdAt || 0);
+    const endedAt = Number(task.finishedAt || 0);
+    if (!startedAt) return 0;
+    return Math.max(0, (endedAt || Date.now()) - startedAt);
+  }
+
+  function getTaskStatusTone(status) {
+    const normalized = String(status || "").trim().toLowerCase();
+    if (["succeeded", "success", "done"].includes(normalized)) return "success";
+    if (["failed", "error"].includes(normalized)) return "error";
+    if (["cancelled", "canceled"].includes(normalized)) return "warn";
+    return "info";
+  }
+
+  function getTaskStatusLabel(status) {
+    const normalized = String(status || "").trim().toLowerCase();
+    if (!normalized) return "运行中";
+    if (normalized === "submitting") return "提交中";
+    if (normalized === "submitted") return "已提交";
+    if (normalized === "running") return "运行中";
+    if (normalized === "queued") return "排队中";
+    if (normalized === "tracking") return "追踪中";
+    if (normalized === "remote-running") return "云端运行中";
+    if (normalized === "downloading") return "下载中";
+    if (normalized === "placing") return "回贴中";
+    if (normalized === "timeout") return "等待超时";
+    if (normalized === "succeeded" || normalized === "success" || normalized === "done") return "已完成";
+    if (normalized === "failed" || normalized === "error") return "失败";
+    if (normalized === "cancelled" || normalized === "canceled") return "已取消";
+    return status;
+  }
+
+  function normalizeTaskStatusStage(status) {
+    const normalized = String(status || "").trim().toLowerCase();
+    if (!normalized) return "running";
+    if (["success", "succeeded", "done"].includes(normalized)) return "success";
+    if (["failed", "error"].includes(normalized)) return "error";
+    if (["cancelled", "canceled"].includes(normalized)) return "cancelled";
+    if ([
+      "submitting",
+      "submitted",
+      "queued",
+      "tracking",
+      "remote-running",
+      "downloading",
+      "placing",
+      "timeout"
+    ].includes(normalized)) {
+      return normalized;
+    }
+    return "running";
+  }
+
+  function getTaskProgressForStage(stage) {
+    const normalized = String(stage || "").trim().toLowerCase();
+    if (normalized === "submitting") return 0.18;
+    if (normalized === "submitted" || normalized === "queued") return 0.28;
+    if (normalized === "running" || normalized === "remote-running") return 0.52;
+    if (normalized === "tracking") return 0.62;
+    if (normalized === "downloading") return 0.76;
+    if (normalized === "placing") return 0.88;
+    if (normalized === "success") return 1;
+    if (normalized === "error" || normalized === "failed" || normalized === "cancelled" || normalized === "timeout") return 1;
+    return 0.42;
+  }
+
+  function getTaskStatusDetail(task) {
+    if (!task || typeof task !== "object") return "";
+    const normalized = String(task.status || "").trim().toLowerCase();
+    if (normalized === "failed" || normalized === "error") {
+      return normalizeTaskFailureMessage(task.errorMessage || task.detail || "任务执行失败", task);
+    }
+    if (task.detail) return String(task.detail);
+    if (normalized === "submitting") return "正在提交到 RunningHub...";
+    if (normalized === "submitted") return "任务已创建，等待 RunningHub 执行。";
+    if (normalized === "running") return "任务执行中，正在等待结果返回。";
+    if (normalized === "queued") return "任务排队中，尚未开始执行。";
+    if (normalized === "tracking") return "本地等待已超时，插件正在后台追踪云端状态。";
+    if (normalized === "remote-running") return "云端仍在运行，本地已切换为后台追踪。";
+    if (normalized === "downloading") return "任务已完成，正在下载结果图。";
+    if (normalized === "placing") return "任务已完成，正在下载结果并贴回 Photoshop。";
+    if (normalized === "timeout") return "本地等待超时，尚未确认云端最终状态。";
+    if (normalized === "succeeded" || normalized === "success" || normalized === "done") return "任务已完成。";
+    if (normalized === "failed" || normalized === "error") return normalizeTaskFailureMessage(task.errorMessage || "任务执行失败", task);
+    if (normalized === "cancelled" || normalized === "canceled") return "任务已取消。";
+    return "";
+  }
+
+  function normalizeTaskChargeValue(value) {
+    if (value == null) return null;
+    if (typeof value === "number") return Number.isFinite(value) ? Math.abs(Number(value.toFixed(3))) : null;
+    const text = String(value).trim();
+    if (!text) return null;
+    const matched = text.replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+    if (!matched) return null;
+    const parsed = Number(matched[0]);
+    return Number.isFinite(parsed) ? Math.abs(Number(parsed.toFixed(3))) : null;
+  }
+
+  function formatTaskChargeDisplay(task) {
+    if (!task || typeof task !== "object") return "";
+    const explicit = String(task.chargeDisplay || "").trim();
+    if (explicit) return explicit;
+    const balanceCharge = normalizeTaskChargeValue(task.balanceCharge != null ? task.balanceCharge : task.charge);
+    const coinsCharge = normalizeTaskChargeValue(task.coinsCharge);
+    const parts = [];
+    if (balanceCharge !== null) parts.push(`-${balanceCharge.toFixed(3)}R`);
+    if (coinsCharge !== null) parts.push(Number.isInteger(coinsCharge) ? `-${coinsCharge}RH` : `-${coinsCharge.toFixed(3)}RH`);
+    return parts.join(" · ");
+  }
+
+  function getCurrentAccountSnapshot() {
+    const accountSummary = modules.state.state.accountSummary || {};
+    return {
+      balance: Number.isFinite(Number(accountSummary.balance)) ? Number(accountSummary.balance) : null,
+      coins: Number.isFinite(Number(accountSummary.coins)) ? Number(accountSummary.coins) : null,
+      updatedAt: Number(accountSummary.updatedAt) || 0
+    };
+  }
+
+  function buildTaskChargePatchFromAccounts(beforeAccount, afterAccount) {
+    const beforeBalance = Number(beforeAccount && beforeAccount.balance);
+    const afterBalance = Number(afterAccount && afterAccount.balance);
+    const beforeCoins = Number(beforeAccount && beforeAccount.coins);
+    const afterCoins = Number(afterAccount && afterAccount.coins);
+    const balanceCharge =
+      Number.isFinite(beforeBalance) && Number.isFinite(afterBalance) && beforeBalance > afterBalance
+        ? Number((beforeBalance - afterBalance).toFixed(3))
+        : null;
+    const coinsCharge =
+      Number.isFinite(beforeCoins) && Number.isFinite(afterCoins) && beforeCoins > afterCoins
+        ? Number((beforeCoins - afterCoins).toFixed(3))
+        : null;
+
+    if (balanceCharge === null && coinsCharge === null) return null;
+    return {
+      charge: balanceCharge,
+      balanceCharge,
+      coinsCharge,
+      chargeDisplay: formatTaskChargeDisplay({ balanceCharge, coinsCharge })
+    };
+  }
+
+  function mergeTaskChargePatch(task, chargePatch) {
+    if (!chargePatch || typeof chargePatch !== "object") return null;
+    const currentBalanceCharge = normalizeTaskChargeValue(task && (task.balanceCharge != null ? task.balanceCharge : task.charge));
+    const currentCoinsCharge = normalizeTaskChargeValue(task && task.coinsCharge);
+    const nextBalanceCharge = normalizeTaskChargeValue(chargePatch.balanceCharge != null ? chargePatch.balanceCharge : chargePatch.charge);
+    const nextCoinsCharge = normalizeTaskChargeValue(chargePatch.coinsCharge);
+    const balanceCharge =
+      nextBalanceCharge !== null && (currentBalanceCharge === null || nextBalanceCharge > currentBalanceCharge)
+        ? nextBalanceCharge
+        : currentBalanceCharge;
+    const coinsCharge =
+      nextCoinsCharge !== null && (currentCoinsCharge === null || nextCoinsCharge > currentCoinsCharge)
+        ? nextCoinsCharge
+        : currentCoinsCharge;
+
+    if (balanceCharge === null && coinsCharge === null) return null;
+    return {
+      charge: balanceCharge,
+      balanceCharge,
+      coinsCharge,
+      chargeDisplay: formatTaskChargeDisplay({ balanceCharge, coinsCharge })
+    };
+  }
+
+  async function refreshAccountAndPatchTaskCharge(taskId) {
+    const normalizedTaskId = String(taskId || "").trim();
+    if (!normalizedTaskId || !modules.settings || typeof modules.settings.refreshAccountSummary !== "function") return null;
+    accountSettlementChain = accountSettlementChain
+      .catch(() => null)
+      .then(async () => {
+        const task = getRunningTasks().find((item) => String(item.taskId || "") === normalizedTaskId) || null;
+        const beforeAccount =
+          task && task.accountSnapshot && typeof task.accountSnapshot === "object"
+            ? task.accountSnapshot
+            : getCurrentAccountSnapshot();
+        const account = await modules.settings.refreshAccountSummary({ quiet: true, force: true });
+        const chargePatch = mergeTaskChargePatch(task, buildTaskChargePatchFromAccounts(beforeAccount, account || getCurrentAccountSnapshot()));
+        if (chargePatch && task) {
+          upsertRunningTask({
+            taskId: normalizedTaskId,
+            ...chargePatch
+          });
+        }
+        return chargePatch;
+      });
+    return accountSettlementChain;
+  }
+
+  function inferTaskFailureCode(task) {
+    if (!task || typeof task !== "object") return "";
+    const explicit = String(task.failureCode || "").trim().toLowerCase();
+    if (explicit) return explicit;
+    const status = String(task.status || "").trim().toLowerCase();
+    const text = `${task.failureLabel || ""} ${task.errorMessage || ""} ${task.detail || ""}`.toLowerCase();
+
+    if (status === "timeout" || /timeout|超时/.test(text)) return "timeout";
+    if (status === "cancelled" || status === "canceled" || /cancel|取消/.test(text)) return "cancelled";
+    if (/task_status_error|status_error|任务状态异常|返回任务状态异常|任务响应信息/.test(text)) return "status_error";
+    if (/欠费|余额不足|insufficient|not enough balance|lack of balance|recharge|quota/.test(text)) return "insufficient_balance";
+    if (/违规|violation|forbidden|policy|safety|moderation|sensitive|blocked|ban|审核|内容安全|内容政策|敏感|拒绝/.test(text)) return "content_policy";
+    if (status === "failed" || status === "error") return "failed";
+    return "";
+  }
+
+  function getTaskFailureLabel(task) {
+    if (!task || typeof task !== "object") return "";
+    const explicit = String(task.failureLabel || "").trim();
+    if (explicit) return explicit;
+    const code = inferTaskFailureCode(task);
+    if (code === "timeout") return "超时";
+    if (code === "cancelled") return "已取消";
+    if (code === "status_error") return "状态异常";
+    if (code === "insufficient_balance") return "欠费";
+    if (code === "content_policy" || code === "violation") return "内容审核";
+    if (code === "failed") return "失败";
+    return "";
+  }
+
+  function getTaskFallbackTitle(task, index = 0) {
+    if (task && typeof task === "object") {
+      const appName = String(task.appName || "").trim();
+      if (appName) return appName;
+      const normalized = String(task.status || "").trim().toLowerCase();
+      if (normalized === "placing") return "回贴中";
+      if (normalized === "downloading") return "下载中";
+      if (normalized === "submitting") return "提交中";
+      if (normalized === "submitted" || normalized === "queued") return "排队中";
+      if (normalized === "tracking" || normalized === "remote-running") return "追踪中";
+      if (normalized === "succeeded" || normalized === "success" || normalized === "done") return "已完成";
+      if (normalized === "failed" || normalized === "error") return "失败";
+      if (normalized === "cancelled" || normalized === "canceled") return "已取消";
+    }
+    return `运行中 ${Math.max(1, Number(index) + 1 || 1)}`;
+  }
+
+  function isPermanentTrackingErrorMessage(message) {
+    const text = String(message || "").trim().toLowerCase();
+    if (!text) return false;
+    return (
+      text.includes("api key") ||
+      text.includes("apikey") ||
+      text.includes("unauthorized") ||
+      text.includes("forbidden") ||
+      text.includes("access denied") ||
+      text.includes("invalid token") ||
+      text.includes("token is invalid") ||
+      text.includes("taskid is missing") ||
+      text.includes("task id is missing") ||
+      text.includes("task not found") ||
+      text.includes("not found") ||
+      text.includes("does not exist") ||
+      text.includes("unknown task") ||
+      text.includes("unknown bridge method")
+    );
+  }
+
+  function isTransientTaskErrorMessage(message) {
+    const text = String(message || "").trim().toLowerCase();
+    if (!text) return false;
+    if (isPermanentTrackingErrorMessage(text)) return false;
+    return (
+      text.includes("abort") ||
+      text.includes("aborted") ||
+      text.includes("timeout") ||
+      text.includes("timed out") ||
+      text.includes("network") ||
+      text.includes("fetch failed") ||
+      text.includes("failed to fetch") ||
+      text.includes("load failed") ||
+      text.includes("request failed (http 408)") ||
+      text.includes("request failed (http 409)") ||
+      text.includes("request failed (http 425)") ||
+      text.includes("request failed (http 429)") ||
+      /request failed \(http 5\d\d\)/.test(text) ||
+      text.includes("econnreset") ||
+      text.includes("enotfound") ||
+      text.includes("etimedout") ||
+      text.includes("socket") ||
+      text.includes("temporarily unavailable")
+    );
+  }
+
+  function shouldStopTrackingFromStatusResult(statusResult) {
+    if (!statusResult || typeof statusResult !== "object") return false;
+    if (String(statusResult.outputUrl || "").trim()) return false;
+    if (statusResult.stillRunning || statusResult.failed) return false;
+    return statusResult.ok === false;
+  }
+
+  function isThirdPartyRunPayload(payload) {
+    return false;
+  }
+
+  function getTaskProviderLabel(payload) {
+    return "RunningHub";
+  }
+
+  function buildTaskStatusRequest(taskId, payload) {
+    const remoteTaskId = String(taskId || "").trim();
+    return {
+      method: "runninghub.fetchTaskStatus",
+      args: [{ apiKey: payload.apiKey, taskId: remoteTaskId, timeoutMs: 30000 }]
+    };
+  }
+
+  function scheduleAccountSummaryRefresh(delayMs = 1200) {
+    if (!modules.runtime.isPluginRuntime()) return;
+    if (!modules.settings || typeof modules.settings.refreshAccountSummary !== "function") return;
+    if (accountRefreshTimer) window.clearTimeout(accountRefreshTimer);
+    accountRefreshTimer = window.setTimeout(() => {
+      accountRefreshTimer = 0;
+      void modules.settings.refreshAccountSummary({ quiet: true, force: true });
+    }, Math.max(0, Number(delayMs) || 0));
+  }
+
+  function sortRunningTasks(tasks) {
+    return tasks
+      .slice()
+      .sort((left, right) => {
+        const leftActive = isTaskTerminalStatus(left.status) ? 1 : 0;
+        const rightActive = isTaskTerminalStatus(right.status) ? 1 : 0;
+        if (leftActive !== rightActive) return leftActive - rightActive;
+        return Number(right.updatedAt || right.createdAt || 0) - Number(left.updatedAt || left.createdAt || 0);
+      });
+  }
+
+  function ensureTaskTickerState() {
+    const hasActiveTask = getActiveRunningTasks().length > 0;
+    if (hasActiveTask && !taskTickerHandle) {
+      taskTickerHandle = window.setInterval(() => {
+        updateRunButtonState();
+      }, 1000);
+      return;
+    }
+    if (!hasActiveTask && taskTickerHandle) {
+      window.clearInterval(taskTickerHandle);
+      taskTickerHandle = 0;
+    }
+  }
+
+  function renderRunningTaskList(tasks) {
+    if (!Array.isArray(tasks) || tasks.length === 0) return "";
+    return sortRunningTasks(tasks)
+      .map((task, index) => {
+        const appName = modules.runtime.escapeHtml(getTaskFallbackTitle(task, index));
+        const taskId = String(task.remoteTaskId || task.taskId || "").trim();
+        const shortTaskId = taskId ? `#${taskId.slice(-8)}` : "等待分配任务 ID";
+        const statusLabel = getTaskStatusLabel(task.status || "running");
+        const statusTone = getTaskStatusTone(task.status || "running");
+        const statusStage = normalizeTaskStatusStage(task.status || "running");
+        const progressValue = getTaskProgressForStage(statusStage).toFixed(2);
+        const isActive = !isTaskTerminalStatus(task.status) && statusStage !== "timeout";
+        const durationLabel = `${isTaskTerminalStatus(task.status) ? "耗时" : "已运行"} ${formatTaskDuration(getTaskElapsedMs(task))}`;
+        const detail = modules.runtime.escapeHtml(getTaskStatusDetail(task));
+        const chargeDisplay = formatTaskChargeDisplay(task);
+        const failureLabel = getTaskFailureLabel(task);
+        const detailPrefix =
+          failureLabel && ["failed", "error", "cancelled", "canceled", "timeout"].includes(String(task.status || "").trim().toLowerCase())
+            ? `失败原因：${failureLabel}${detail ? " · " : ""}`
+            : "";
+        const canCancel = isTaskCancellable(task);
+        const canDelete = isTaskDeletable(task);
+        const canOpenAction = canOpenTaskAction(task);
+        const actionLabel = getTaskActionLabel(task);
+        const actionTitle = getTaskActionTitle(task);
+        const actionTaskId = modules.runtime.escapeHtml(String(task.taskId || "").trim());
+        return `
+          <div class="running-task-item" data-stage="${modules.runtime.escapeHtml(statusStage)}" data-active="${isActive ? "true" : "false"}" style="--task-progress: ${progressValue}">
+            <div class="running-task-main">
+              <div class="running-task-topline">
+                <div class="running-task-title">${appName}</div>
+                <div class="running-task-topline-actions">
+                  <span class="status-chip running-task-status-chip" data-status="${modules.runtime.escapeHtml(statusTone)}" data-stage="${modules.runtime.escapeHtml(statusStage)}">${modules.runtime.escapeHtml(statusLabel)}</span>
+                  ${
+                    canOpenAction
+                      ? `<button class="mini-btn running-task-inline-btn running-task-detail-btn" type="button" data-action="open-task-action-url" data-task-id="${actionTaskId}" title="${modules.runtime.escapeHtml(actionTitle)}">${modules.runtime.escapeHtml(actionLabel)}</button>`
+                      : ""
+                  }
+                  ${
+                    canCancel
+                      ? `<button class="mini-btn running-task-inline-btn" type="button" data-action="cancel-running-task" data-task-id="${actionTaskId}">取消</button>`
+                      : canDelete
+                        ? `<button class="mini-btn running-task-inline-btn" type="button" data-action="delete-running-task" data-task-id="${actionTaskId}">删除</button>`
+                        : ""
+                  }
+                </div>
+              </div>
+              <div class="running-task-meta">${modules.runtime.escapeHtml(shortTaskId)} · ${modules.runtime.escapeHtml(durationLabel)}${chargeDisplay ? ` · ${modules.runtime.escapeHtml(chargeDisplay)}` : ""}</div>
+              <div class="running-task-detail">${modules.runtime.escapeHtml(detailPrefix)}${detail}</div>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  }
+
+  function updateRunButtonState() {
+    const state = modules.state.state;
+    const runButton = modules.runtime.getById("btnRun");
+    const taskStatusSummary = modules.runtime.getById("taskStatusSummary");
+    const runningTaskList = modules.runtime.getById("runningTaskList");
+    const hasCurrentApp = !!state.currentApp;
+    const runningTasks = getRunningTasks();
+    const activeRunningTasks = getActiveRunningTasks();
+    const hasRunningTask = runningTasks.length > 0;
+    const activeCount = activeRunningTasks.length;
+    const maxConcurrentTasks = getMaxConcurrentTasks();
+    const concurrencyReached = activeCount >= maxConcurrentTasks;
+    const cooldownActive = isRunCooldownActive();
+    const cooldownSeconds = Math.max(1, Math.ceil((runButtonCooldownUntil - Date.now()) / 1000));
+    const quickMode = state.workspaceMode === "quick";
+
+    if (runButton) {
+      runButton.disabled = quickMode || !hasCurrentApp || concurrencyReached || cooldownActive;
+      if (quickMode) {
+        runButton.textContent = "点击快捷入口运行";
+      } else if (!hasCurrentApp) {
+        runButton.textContent = "开始运行";
+      } else if (concurrencyReached) {
+        runButton.textContent = `并发已满 ${activeCount}/${maxConcurrentTasks}`;
+      } else if (cooldownActive) {
+        runButton.textContent = `请稍候 ${cooldownSeconds}s`;
+      } else if (activeCount > 0) {
+        runButton.textContent = `运行新任务 ${activeCount}/${maxConcurrentTasks}`;
+      } else {
+        runButton.textContent = `运行 ${modules.state.getAppDisplayName(state.currentApp)}`;
+      }
+    }
+
+    if (taskStatusSummary) {
+      if (quickMode) {
+        taskStatusSummary.textContent =
+          activeCount > 0
+            ? `后台任务：进行中 ${activeCount}/${maxConcurrentTasks} 个，快捷入口仍可在并发未满时继续提交。`
+            : "后台任务：选择一个快捷入口即可直接运行。";
+      } else if (!hasCurrentApp) {
+        taskStatusSummary.textContent = "后台任务：无，请先选择应用。";
+      } else if (concurrencyReached) {
+        taskStatusSummary.textContent = `后台任务：进行中 ${activeCount}/${maxConcurrentTasks} 个，已达到并发上限，请等待任务完成或在卡片中取消。`;
+      } else if (cooldownActive) {
+        taskStatusSummary.textContent = `后台任务：已进入提交冷却，${cooldownSeconds}s 后可继续发送新任务。`;
+      } else if (activeCount > 0) {
+        taskStatusSummary.textContent = `后台任务：进行中 ${activeCount}/${maxConcurrentTasks} 个，可继续发送新任务，也可在卡片中逐个取消。`;
+      } else if (hasRunningTask) {
+        taskStatusSummary.textContent = `后台任务：当前无进行中任务，已保留最近 ${runningTasks.length} 条任务卡片。`;
+      } else {
+        taskStatusSummary.textContent = `后台任务：无，已就绪，可直接运行 ${modules.state.getAppDisplayName(state.currentApp)}。`;
+      }
+    }
+
+    if (quickMode) {
+      const appPickerMeta = modules.runtime.getById("appPickerMeta");
+      if (appPickerMeta) appPickerMeta.innerHTML = renderQuickModeMeta();
+    }
+
+    if (runningTaskList) {
+      runningTaskList.hidden = false;
+      runningTaskList.innerHTML = hasRunningTask ? renderRunningTaskList(runningTasks) : '<div class="running-task-empty">运行后的任务会显示在这里。</div>';
+    }
+
+    document.querySelectorAll(".quick-entry-run-btn").forEach((button) => {
+      const isSubmitting = button.dataset.submitting === "true";
+      const concurrencyLabel = formatConcurrencyLabel(activeCount, maxConcurrentTasks);
+      button.disabled = isSubmitting || concurrencyReached || cooldownActive;
+      if (isSubmitting) {
+        button.textContent = `提交中 ${concurrencyLabel}`;
+      } else if (concurrencyReached) {
+        button.textContent = `并发已满 ${concurrencyLabel}`;
+      } else if (cooldownActive) {
+        button.textContent = `稍候 ${cooldownSeconds}s`;
+      } else if (activeCount > 0) {
+        button.textContent = `运行 ${concurrencyLabel}`;
+      } else {
+        button.textContent = "运行";
+      }
+    });
+
+    ensureTaskTickerState();
+  }
+  function renderField(input) {
+    const runtime = modules.runtime;
+    const state = modules.state.state;
+    const key = String(input.key || "").trim();
+    const label = runtime.escapeHtml(input.label || input.name || key);
+    const requiredMark = input.required ? '<span class="field-required">*</span>' : "";
+    const value = state.formValues[key];
+    const escapedKey = runtime.escapeHtml(key);
+
+    if (isImageInput(input)) return renderImageField(input);
+
+    if (input.type === "textarea" || input.type === "multiline" || isPromptField(input)) {
+      const currentValue = String(value ?? "");
+      const showAiOptimizeButton = isPrimaryPromptField(input);
+      const fieldId = `dynamic-field-${key.replace(/[^a-zA-Z0-9_-]/g, "-") || "input"}`;
+      const aiOptimizeAvailability =
+        showAiOptimizeButton && modules.aiOptimize && typeof modules.aiOptimize.getAvailability === "function"
+          ? modules.aiOptimize.getAvailability(key)
+          : { available: false, reason: "" };
+      return `
+        <div class="field dynamic-field ${isPromptField(input) ? "prompt-field" : ""}">
+          <span class="field-label">
+            <label for="${runtime.escapeHtml(fieldId)}">${label}${requiredMark}</label>
+            ${
+              isPromptField(input)
+                ? `
+                  <span class="prompt-action-group">
+                    <button class="mini-btn template-trigger-btn" type="button" data-action="open-template-picker" data-form-key="${escapedKey}">预设</button>
+                    ${
+                      showAiOptimizeButton
+                        ? `<button class="mini-btn ai-optimize-trigger-btn" type="button" data-action="open-ai-optimize" data-form-key="${escapedKey}" ${aiOptimizeAvailability.available ? "" : "disabled"} title="${runtime.escapeHtml(aiOptimizeAvailability.available ? "基于当前图片和主 prompt 生成优化建议" : aiOptimizeAvailability.reason || "当前不可用")}">AI优化</button>`
+                        : ""
+                    }
+                  </span>
+                `
+                : ""
+            }
+          </span>
+          <textarea id="${runtime.escapeHtml(fieldId)}" class="field-input field-textarea" rows="4" data-form-key="${escapedKey}">${runtime.escapeHtml(currentValue)}</textarea>
+          ${isPromptField(input) ? renderPromptHint(currentValue) : ""}
+        </div>
+      `;
+    }
+
+    if (input.type === "number" || input.type === "int" || input.type === "float") {
+      const numberKind = getNumericInputKind(input, value) || "int";
+      const step = getNumericInputStep(input, value);
+      const formattedValue = formatNumericInputValue(input, value);
+      return `<label class="field dynamic-field"><span class="field-label">${label}${requiredMark}</span><input class="field-input" type="number" data-form-key="${escapedKey}" data-number-kind="${runtime.escapeHtml(numberKind)}" step="${runtime.escapeHtml(String(step))}" value="${runtime.escapeHtml(formattedValue)}" /></label>`;
+    }
+
+    if (input.type === "boolean" || input.type === "switch" || input.type === "checkbox") {
+      return `<label class="field toggle-field"><span class="field-label">${label}${requiredMark}</span><label class="checkbox-line"><input type="checkbox" data-form-key="${escapedKey}" ${value ? "checked" : ""} /><span>启用</span></label></label>`;
+    }
+
+    if (input.type === "select" || input.type === "enum") {
+      const options = Array.isArray(input.options) ? input.options : [];
+      const customKey = String(input.customKey || `${key}Custom`);
+      const customValue = String(state.formValues[customKey] || "");
+      const currentValue = String(value ?? "");
+      const optionValues = options.map((option) => String((typeof option === "object" ? option.value : option) ?? ""));
+      const isCustomSelected = Boolean(input.allowCustom && currentValue && !optionValues.includes(currentValue));
+      const selectedValue = isCustomSelected ? "__custom__" : currentValue;
+      return `<label class="field dynamic-field"><span class="field-label">${label}${requiredMark}</span><select class="field-input" data-form-key="${escapedKey}"><option value="">请选择</option>${options
+        .map((option) => {
+          const optValue = typeof option === "object" ? option.value : option;
+          const optLabel = typeof option === "object" ? option.label : option;
+          return `<option value="${runtime.escapeHtml(String(optValue ?? ""))}" ${selectedValue === String(optValue ?? "") ? "selected" : ""}>${runtime.escapeHtml(String(optLabel ?? optValue ?? ""))}</option>`;
+        })
+        .join("")}</select>${
+        input.allowCustom
+          ? `<input class="field-input third-party-custom-input ${selectedValue === "__custom__" ? "" : "is-hidden"}" type="text" data-form-key="${runtime.escapeHtml(customKey)}" value="${runtime.escapeHtml(isCustomSelected ? currentValue : customValue)}" placeholder="${runtime.escapeHtml(input.customPlaceholder || "输入自定义值")}" />`
+          : ""
+      }</label>`;
+    }
+
+    return `<label class="field dynamic-field"><span class="field-label">${label}${requiredMark}</span><input class="field-input" type="text" data-form-key="${escapedKey}" value="${runtime.escapeHtml(String(value ?? ""))}" /></label>`;
+  }
+
+  function getQuickEntryDisplayTitle(entry, index, entries) {
+    const title = String((entry && entry.title) || "未命名快捷入口").trim() || "未命名快捷入口";
+    const sameBefore = entries
+      .slice(0, index)
+      .filter((item) => String((item && item.title) || "").trim() === title).length;
+    return sameBefore > 0 ? `${title} (${sameBefore + 1})` : title;
+  }
+
+  function renderQuickEntriesPanel() {
+    const runtime = modules.runtime;
+    const entries = Array.isArray(modules.state.state.quickEntries) ? modules.state.state.quickEntries : [];
+    if (entries.length === 0) {
+      return `
+        <div class="quick-entry-panel">
+          <div class="empty-panel">
+            <h4>还没有快捷入口</h4>
+            <p>切回普通应用，填好参数后点击“快捷”，即可把当前应用和非图片参数保存成一个入口。</p>
+          </div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="quick-entry-panel">
+        <div class="quick-entry-list">
+          ${entries
+            .map((entry, index) => {
+              const id = runtime.escapeHtml(String(entry.id || ""));
+              const title = runtime.escapeHtml(getQuickEntryDisplayTitle(entry, index, entries));
+              const appName = runtime.escapeHtml(String((entry.appRef && entry.appRef.appName) || "未命名应用"));
+              const runCount = Number(entry.meta && entry.meta.runCount) || 0;
+              return `
+                <article class="quick-entry-card" data-quick-entry-id="${id}">
+                  <div class="quick-entry-main">
+                    <strong>${title}</strong>
+                    <span>${appName} · 需要选区${runCount > 0 ? ` · 已运行 ${runtime.escapeHtml(String(runCount))} 次` : ""}</span>
+                  </div>
+                  <div class="inline-actions quick-entry-actions">
+                    <button class="mini-btn quick-entry-run-btn" type="button" data-action="run-quick-entry" data-quick-entry-id="${id}">运行</button>
+                    <button class="mini-btn" type="button" data-action="rename-quick-entry" data-quick-entry-id="${id}">改名</button>
+                    <button class="mini-btn" type="button" data-action="delete-quick-entry" data-quick-entry-id="${id}">删</button>
+                  </div>
+                </article>
+              `;
+            })
+            .join("")}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderWorkspace() {
+    const runtime = modules.runtime;
+    const state = modules.state.state;
+    const appPickerMeta = runtime.getById("appPickerMeta");
+    const dynamicInputContainer = runtime.getById("dynamicInputContainer");
+    const workspaceInputArea = runtime.getById("workspaceInputArea");
+    const createQuickEntryButton = runtime.getById("btnCreateQuickEntry");
+    const quickMode = state.workspaceMode === "quick";
+
+    if (appPickerMeta) {
+      appPickerMeta.innerHTML = quickMode ? renderQuickModeMeta() : renderAppMeta(state.currentApp);
+    }
+
+    document.body.classList.toggle("workspace-mode-quick", quickMode);
+    if (workspaceInputArea) workspaceInputArea.classList.toggle("workspace-quick-card", quickMode);
+    if (createQuickEntryButton) {
+      createQuickEntryButton.hidden = quickMode;
+      createQuickEntryButton.disabled = !state.currentApp;
+    }
+
+    renderImageInputArea();
+
+    if (dynamicInputContainer) {
+      if (quickMode) {
+        dynamicInputContainer.innerHTML = renderQuickEntriesPanel();
+      } else if (!state.currentApp) {
+        dynamicInputContainer.innerHTML =
+          '<div class="empty-panel"><h4>动态表单区</h4><p>请先选择一个已保存应用，后续这里会根据输入结构动态渲染表单。</p></div>';
+      } else if (!Array.isArray(state.currentApp.inputs) || state.currentApp.inputs.length === 0) {
+        dynamicInputContainer.innerHTML = `<div class="empty-panel"><h4>${runtime.escapeHtml(modules.state.getAppDisplayName(state.currentApp))}</h4><p>当前应用还没有输入结构。你可以先去设置页编辑应用，手动补齐输入 JSON。</p></div>`;
+      } else {
+        dynamicInputContainer.innerHTML = `<div class="dynamic-form">${state.currentApp.inputs.map(renderField).join("")}</div>`;
+      }
+    }
+
+    updateRunButtonState();
+  }
+
+  function cloneWorkspaceFormValue(value) {
+    if (value == null) return value;
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") return value;
+    if (hasImageAsset(value)) return cloneCaptureAsset(value);
+    if (Array.isArray(value)) return value.map(cloneWorkspaceFormValue);
+    if (value && typeof value === "object") {
+      const out = {};
+      Object.keys(value).forEach((key) => {
+        out[key] = cloneWorkspaceFormValue(value[key]);
+      });
+      return out;
+    }
+    return value;
+  }
+
+  function captureWorkspaceFormSnapshot() {
+    const state = modules.state.state;
+    collectFormValuesFromDom();
+    return {
+      appId: String((state.currentApp && state.currentApp.id) || ""),
+      formValues: cloneWorkspaceFormValue(state.formValues || {})
+    };
+  }
+
+  function restoreWorkspaceFormSnapshot(snapshot) {
+    const state = modules.state.state;
+    const currentAppId = String((state.currentApp && state.currentApp.id) || "");
+    if (!snapshot || typeof snapshot !== "object" || !snapshot.formValues || currentAppId !== String(snapshot.appId || "")) {
+      return false;
+    }
+    state.formValues = {
+      ...modules.state.buildDefaultFormValues(state.currentApp),
+      ...cloneWorkspaceFormValue(snapshot.formValues)
+    };
+    renderWorkspace();
+    return true;
+  }
+
+  function collectFormValuesFromDom() {
+    const state = modules.state.state;
+    const container = modules.runtime.getById("dynamicInputContainer");
+    if (!container) return;
+    container.querySelectorAll("[data-form-key]").forEach((element) => {
+      const key = element.getAttribute("data-form-key");
+      if (!key) return;
+      if (element.matches('input[type="checkbox"]')) {
+        state.formValues[key] = Boolean(element.checked);
+        return;
+      }
+      const inputMeta = (state.currentApp?.inputs || []).find((item) => String(item.key || "") === key);
+      if (inputMeta && isImageInput(inputMeta)) return;
+      if (element.matches("input, textarea, select")) {
+        const nextValue = inputMeta ? getNormalizedFieldValue(inputMeta, element.value) : element.value;
+        if (inputMeta && inputMeta.allowCustom && String(nextValue) === "__custom__") {
+          const customKey = String(inputMeta.customKey || `${key}Custom`);
+          const customInput = container.querySelector(`[data-form-key="${customKey}"]`);
+          state.formValues[customKey] = customInput ? customInput.value : state.formValues[customKey];
+          state.formValues[key] = String(state.formValues[customKey] || "").trim();
+        } else {
+          state.formValues[key] = nextValue;
+        }
+        if (inputMeta && isNumericInput(inputMeta) && element.matches('input[type="number"]') && !isNumericInputInterimValue(nextValue)) {
+          element.value = formatNumericInputValue(inputMeta, nextValue);
+        }
+      }
+    });
+  }
+
+  function updateThirdPartyDynamicOptions() {
+    return false;
+  }
+
+  function buildRunPayload() {
+    const state = modules.state.state;
+    collectFormValuesFromDom();
+    const currentAppId = modules.state.resolveAppId(state.currentApp);
+    const payload = {
+      appId: currentAppId,
+      appName: state.currentApp ? state.currentApp.name : "",
+      app: state.currentApp
+        ? {
+            id: state.currentApp.id,
+            appId: currentAppId,
+            name: state.currentApp.name,
+            inputs: Array.isArray(state.currentApp.inputs) ? state.currentApp.inputs : []
+          }
+        : null,
+      apiKey: state.settings.apiKey || "",
+      inputs: normalizePayloadInputs(state.currentApp, state.formValues),
+      settings: {
+        pollInterval: state.settings.pollInterval,
+        timeout: state.settings.timeout,
+        maxConcurrentTasks: state.settings.maxConcurrentTasks,
+        autoFillEmptyImageInputs: state.settings.autoFillEmptyImageInputs === true
+      }
+    };
+    state.lastRunPayload = payload;
+    return payload;
+  }
+
+  function syncPrimaryRunningTask() {
+    const tasks = Array.isArray(modules.state.state.runningTasks) ? modules.state.state.runningTasks : [];
+    const firstTask = tasks[0] || null;
+    modules.state.state.runningTask = firstTask
+      ? { taskId: String(firstTask.taskId || ""), appName: String(firstTask.appName || ""), status: String(firstTask.status || "running") }
+      : { taskId: "", appName: "", status: "idle" };
+  }
+
+  function createLocalTaskId() {
+    return `local-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  function upsertRunningTask(taskOrTaskId, appName = "", status = "running") {
+    const state = modules.state.state;
+    const patch =
+      taskOrTaskId && typeof taskOrTaskId === "object"
+        ? { ...taskOrTaskId }
+        : {
+            taskId: String(taskOrTaskId || "").trim(),
+            appName: String(appName || "").trim(),
+            status: String(status || "running").trim() || "running"
+          };
+    const normalizedTaskId = String(patch.taskId || "").trim();
+    if (!normalizedTaskId) return null;
+    const hasOwn = (key) => Object.prototype.hasOwnProperty.call(patch, key);
+
+    const now = Date.now();
+    const nextTask = {
+      taskId: normalizedTaskId,
+      remoteTaskId: String(patch.remoteTaskId || patch.taskId || "").trim(),
+      provider: String(patch.provider || "").trim(),
+      appName: String(patch.appName || "").trim(),
+      status: hasOwn("status") ? String(patch.status || "running").trim() || "running" : undefined,
+      detail: String(patch.detail || "").trim(),
+      errorMessage: String(patch.errorMessage || "").trim(),
+      charge: hasOwn("charge") ? normalizeTaskChargeValue(patch.charge) : undefined,
+      balanceCharge: hasOwn("balanceCharge") ? normalizeTaskChargeValue(patch.balanceCharge) : undefined,
+      coinsCharge: hasOwn("coinsCharge") ? normalizeTaskChargeValue(patch.coinsCharge) : undefined,
+      chargeDisplay: hasOwn("chargeDisplay") ? String(patch.chargeDisplay || "").trim() : undefined,
+      accountSnapshot: hasOwn("accountSnapshot")
+        ? (patch.accountSnapshot && typeof patch.accountSnapshot === "object" ? { ...patch.accountSnapshot } : null)
+        : undefined,
+      failureCode: String(patch.failureCode || "").trim(),
+      failureLabel: String(patch.failureLabel || "").trim(),
+      outputUrl: hasOwn("outputUrl") ? String(patch.outputUrl || "").trim() : undefined,
+      detailUrl: hasOwn("detailUrl") ? String(patch.detailUrl || "").trim() : undefined,
+      sourceDocument: patch.sourceDocument && typeof patch.sourceDocument === "object" ? patch.sourceDocument : null,
+      createdAt: Number(patch.createdAt) > 0 ? Number(patch.createdAt) : now,
+      submittedAt: Number(patch.submittedAt) > 0 ? Number(patch.submittedAt) : now,
+      finishedAt: Number(patch.finishedAt) > 0 ? Number(patch.finishedAt) : 0,
+      updatedAt: Number(patch.updatedAt) > 0 ? Number(patch.updatedAt) : now,
+      placementDocumentId: Number(patch.placementDocumentId) > 0 ? Number(patch.placementDocumentId) : 0
+    };
+
+    const list = Array.isArray(state.runningTasks) ? state.runningTasks.slice() : [];
+    const index = list.findIndex((item) => String(item.taskId || "") === normalizedTaskId);
+    if (index >= 0) {
+      const current = list[index];
+      list[index] = {
+        ...current,
+        ...nextTask,
+        provider: nextTask.provider || current.provider || "",
+        appName: nextTask.appName || current.appName || "",
+        status: nextTask.status || current.status || "running",
+        charge: nextTask.charge !== undefined ? nextTask.charge : current.charge,
+        balanceCharge: nextTask.balanceCharge !== undefined ? nextTask.balanceCharge : current.balanceCharge,
+        coinsCharge: nextTask.coinsCharge !== undefined ? nextTask.coinsCharge : current.coinsCharge,
+        chargeDisplay: nextTask.chargeDisplay !== undefined ? nextTask.chargeDisplay : current.chargeDisplay,
+        accountSnapshot: nextTask.accountSnapshot !== undefined ? nextTask.accountSnapshot : current.accountSnapshot,
+        outputUrl: nextTask.outputUrl !== undefined ? nextTask.outputUrl : current.outputUrl || "",
+        detailUrl: nextTask.detailUrl !== undefined ? nextTask.detailUrl : current.detailUrl || "",
+        createdAt: Number(current.createdAt) > 0 ? Number(current.createdAt) : nextTask.createdAt,
+        submittedAt: Number(current.submittedAt) > 0 ? Number(current.submittedAt) : nextTask.submittedAt,
+        finishedAt: Number(nextTask.finishedAt) > 0 ? Number(nextTask.finishedAt) : Number(current.finishedAt) || 0,
+        placementDocumentId:
+          Number(nextTask.placementDocumentId) > 0 ? Number(nextTask.placementDocumentId) : Number(current.placementDocumentId) || 0
+      };
+    } else {
+      list.unshift({
+        ...nextTask,
+        status: nextTask.status || "running"
+      });
+    }
+
+    state.runningTasks = sortRunningTasks(list).slice(0, TASK_CARD_LIMIT);
+    syncPrimaryRunningTask();
+    updateRunButtonState();
+    return state.runningTasks.find((item) => String(item.taskId || "") === normalizedTaskId) || null;
+  }
+
+  function replaceRunningTaskId(currentTaskId, nextTaskPatch = {}) {
+    const state = modules.state.state;
+    const normalizedCurrentTaskId = String(currentTaskId || "").trim();
+    const normalizedNextTaskId = String(nextTaskPatch.taskId || "").trim();
+    if (!normalizedCurrentTaskId || !normalizedNextTaskId) return null;
+
+    const list = Array.isArray(state.runningTasks) ? state.runningTasks.slice() : [];
+    const index = list.findIndex((item) => String(item.taskId || "") === normalizedCurrentTaskId);
+    if (index < 0) return upsertRunningTask(nextTaskPatch);
+
+    const current = list[index];
+    list[index] = {
+      ...current,
+      ...nextTaskPatch,
+      taskId: normalizedNextTaskId,
+      remoteTaskId: String(nextTaskPatch.remoteTaskId || normalizedNextTaskId).trim(),
+      finishedAt: Number(nextTaskPatch.finishedAt) > 0 ? Number(nextTaskPatch.finishedAt) : Number(current.finishedAt) || 0,
+      updatedAt: Date.now()
+    };
+    state.runningTasks = sortRunningTasks(list).slice(0, TASK_CARD_LIMIT);
+    syncPrimaryRunningTask();
+    updateRunButtonState();
+    return state.runningTasks.find((item) => String(item.taskId || "") === normalizedNextTaskId) || null;
+  }
+
+  function deleteRunningTask(taskId = "") {
+    const state = modules.state.state;
+    const normalizedTaskId = String(taskId || "").trim();
+    if (!normalizedTaskId) return;
+    stopTaskStatusTracking(normalizedTaskId);
+    state.runningTasks = (Array.isArray(state.runningTasks) ? state.runningTasks : []).filter(
+      (item) => String(item.taskId || "") !== normalizedTaskId
+    );
+    syncPrimaryRunningTask();
+    updateRunButtonState();
+  }
+
+  function stopTaskStatusTracking(taskId = "") {
+    const normalizedTaskId = String(taskId || "").trim();
+    if (!normalizedTaskId) return;
+    const timerId = taskTrackingTimers.get(normalizedTaskId);
+    if (timerId) {
+      window.clearInterval(timerId);
+      taskTrackingTimers.delete(normalizedTaskId);
+    }
+    taskTrackingFailureCounts.delete(normalizedTaskId);
+  }
+
+  async function finalizeTrackedTaskSuccess(taskId, payload, sourceDocument, statusResult) {
+    const remoteTaskId = String(taskId || "").trim();
+    const outputUrl = String((statusResult && statusResult.outputUrl) || "").trim();
+    if (!remoteTaskId || !outputUrl) return;
+    const completedAt = Date.now();
+
+    stopTaskStatusTracking(remoteTaskId);
+    upsertRunningTask({
+      taskId: remoteTaskId,
+      remoteTaskId,
+      appName: payload.appName,
+      status: "placing",
+      detail: "后台追踪确认任务已完成，结果已返回。",
+      charge: statusResult && statusResult.charge,
+      balanceCharge: statusResult && statusResult.balanceCharge,
+      coinsCharge: statusResult && statusResult.coinsCharge,
+      chargeDisplay: statusResult && statusResult.chargeDisplay,
+      outputUrl,
+      sourceDocument,
+      finishedAt: completedAt
+    });
+    await refreshAccountAndPatchTaskCharge(remoteTaskId);
+    setLastResult({
+      appName: payload.appName,
+      sourceDocument,
+      outputUrl,
+      taskId: remoteTaskId
+    });
+    modules.ui.logToWorkspace(`后台追踪发现任务已完成，结果地址：${outputUrl}`, "success");
+
+      try {
+        const placementResponse = await autoPlaceResult({
+          appName: payload.appName,
+          sourceDocument,
+          outputUrl,
+          taskId: remoteTaskId
+        });
+        if (placementResponse && placementResponse.queued) {
+          upsertRunningTask({
+            taskId: remoteTaskId,
+            remoteTaskId,
+            appName: payload.appName,
+            status: "placing",
+            detail: "任务已完成，但 Photoshop 当前正忙，返图已暂停，稍后会自动继续贴回。"
+          });
+          return;
+        }
+        upsertRunningTask({
+          taskId: remoteTaskId,
+          remoteTaskId,
+          appName: payload.appName,
+        status: "succeeded",
+        detail:
+          placementResponse && placementResponse.documentId
+            ? `后台追踪确认完成，并已自动贴回 Photoshop 文档 #${placementResponse.documentId}。`
+            : "后台追踪确认完成，可继续查看结果。"
+      });
+    } catch (placementError) {
+      const placementMessage =
+        placementError && placementError.message
+          ? placementError.message
+          : String(placementError || "自动贴回 Photoshop 失败");
+      modules.ui.logToWorkspace(`后台追踪确认任务完成，但自动贴回失败：${placementMessage}`, "warn");
+      upsertRunningTask({
+        taskId: remoteTaskId,
+        remoteTaskId,
+        appName: payload.appName,
+        status: "succeeded",
+        detail: `后台追踪确认任务已完成，但自动贴回失败：${placementMessage}`
+      });
+    }
+  }
+
+  function startTaskStatusTracking(taskId, payload, sourceDocument) {
+    const remoteTaskId = String(taskId || "").trim();
+    if (!remoteTaskId || taskTrackingTimers.has(remoteTaskId) || !modules.runtime.isPluginRuntime()) return;
+    const providerLabel = getTaskProviderLabel(payload);
+    taskTrackingFailureCounts.set(remoteTaskId, 0);
+
+    const trackOnce = async () => {
+      try {
+        const statusRequest = buildTaskStatusRequest(remoteTaskId, payload);
+        const statusResult = await modules.runtime.callHost(statusRequest.method, statusRequest.args, { timeoutMs: 35000 });
+        const remoteStatus = String((statusResult && statusResult.status) || "").trim().toUpperCase();
+
+        if (statusResult && String(statusResult.outputUrl || "").trim()) {
+          await finalizeTrackedTaskSuccess(remoteTaskId, payload, sourceDocument, statusResult);
+          return;
+        }
+
+        if (shouldStopTrackingFromStatusResult(statusResult)) {
+          stopTaskStatusTracking(remoteTaskId);
+          const finishedAt = Date.now();
+          const rawFailMessage = String(
+            (statusResult && statusResult.message) || `后台追踪已停止：${providerLabel} 未返回可继续追踪的有效状态。`
+          ).trim();
+          const failMessage = normalizeTaskFailureMessage(rawFailMessage, { provider: payload.provider || "", appName: payload.appName });
+          upsertRunningTask({
+            taskId: remoteTaskId,
+            remoteTaskId,
+            appName: payload.appName,
+            status: "failed",
+            detail: `后台追踪已停止：${failMessage}`,
+            errorMessage: failMessage,
+            failureLabel: getTaskFailureLabel({
+              status: "failed",
+              errorMessage: failMessage,
+              detail: failMessage
+            }),
+            sourceDocument,
+            finishedAt
+          });
+          modules.ui.logToWorkspace(`后台追踪已停止：${failMessage}`, "error");
+          return;
+        }
+
+        if (statusResult && statusResult.failed) {
+          stopTaskStatusTracking(remoteTaskId);
+          const finishedAt = Date.now();
+          const rawFailMessage = String(
+            (statusResult && statusResult.message) || `${providerLabel} 返回失败状态 ${remoteStatus || "FAILED"}`
+          ).trim();
+          const failMessage = normalizeTaskFailureMessage(rawFailMessage, { provider: payload.provider || "", appName: payload.appName });
+          upsertRunningTask({
+            taskId: remoteTaskId,
+            remoteTaskId,
+            appName: payload.appName,
+            status: "failed",
+            detail: `后台追踪确认云端任务失败：${failMessage}`,
+            errorMessage: failMessage,
+            charge: statusResult && statusResult.charge,
+            balanceCharge: statusResult && statusResult.balanceCharge,
+            coinsCharge: statusResult && statusResult.coinsCharge,
+            chargeDisplay: statusResult && statusResult.chargeDisplay,
+            failureLabel: getTaskFailureLabel({
+              status: "failed",
+              errorMessage: failMessage,
+              detail: failMessage
+            }),
+            sourceDocument,
+            finishedAt
+          });
+          await refreshAccountAndPatchTaskCharge(remoteTaskId);
+          modules.ui.logToWorkspace(`后台追踪确认任务失败：${failMessage}`, "error");
+          return;
+        }
+
+        taskTrackingFailureCounts.set(remoteTaskId, 0);
+
+        const nextStatus =
+          statusResult && statusResult.stillRunning
+            ? (remoteStatus === "QUEUED" || remoteStatus === "QUEUE" ? "queued" : "remote-running")
+            : "tracking";
+        const nextDetail =
+          statusResult && statusResult.stillRunning
+            ? `${providerLabel} 状态：${remoteStatus || "RUNNING"}，插件继续后台追踪中。`
+            : `暂未获取到终态结果${statusResult && statusResult.message ? `：${statusResult.message}` : "，插件继续后台追踪中。"}`;
+        upsertRunningTask({
+          taskId: remoteTaskId,
+          remoteTaskId,
+          appName: payload.appName,
+          status: nextStatus,
+          detail: nextDetail,
+          sourceDocument
+        });
+      } catch (error) {
+        const message = String(error && error.message ? error.message : error || "后台追踪失败").trim();
+        const nextFailureCount = Number(taskTrackingFailureCounts.get(remoteTaskId) || 0) + 1;
+        taskTrackingFailureCounts.set(remoteTaskId, nextFailureCount);
+
+        if (isPermanentTrackingErrorMessage(message) || nextFailureCount >= TASK_TRACKING_MAX_TEMP_FAILURES) {
+          stopTaskStatusTracking(remoteTaskId);
+          const rawFinalMessage = isPermanentTrackingErrorMessage(message)
+            ? message
+            : `${message}（已连续失败 ${nextFailureCount} 次，停止自动重试）`;
+          const finalMessage = normalizeTaskFailureMessage(rawFinalMessage, { provider: payload.provider || "", appName: payload.appName });
+          upsertRunningTask({
+            taskId: remoteTaskId,
+            remoteTaskId,
+            appName: payload.appName,
+            status: "failed",
+            detail: `后台追踪已停止：${finalMessage}`,
+            errorMessage: finalMessage,
+            failureLabel: getTaskFailureLabel({
+              status: "failed",
+              errorMessage: finalMessage,
+              detail: finalMessage
+            }),
+            sourceDocument,
+            finishedAt: Date.now()
+          });
+          modules.ui.logToWorkspace(`后台追踪已停止：${finalMessage}`, "error");
+          return;
+        }
+
+        upsertRunningTask({
+          taskId: remoteTaskId,
+          remoteTaskId,
+          appName: payload.appName,
+          status: "tracking",
+          detail: `后台追踪暂时失败：${message}，稍后会继续重试（${nextFailureCount}/${TASK_TRACKING_MAX_TEMP_FAILURES}）。`,
+          sourceDocument
+        });
+      }
+    };
+
+    const timerId = window.setInterval(() => {
+      void trackOnce();
+    }, TASK_TRACKING_INTERVAL_MS);
+    taskTrackingTimers.set(remoteTaskId, timerId);
+    void trackOnce();
+  }
+
+  function clearLastResult() {
+    modules.state.state.lastResult = { appName: "", sourceDocument: null, outputUrl: "", taskId: "", placedAt: 0 };
+    updateRunButtonState();
+  }
+
+  function setLastResult(payload) {
+    const data = payload && typeof payload === "object" ? payload : {};
+    modules.state.state.lastResult = {
+      appName: String(data.appName || "").trim(),
+      sourceDocument: data.sourceDocument && typeof data.sourceDocument === "object" ? data.sourceDocument : null,
+      outputUrl: String(data.outputUrl || "").trim(),
+      taskId: String(data.taskId || "").trim(),
+      placedAt: Number(data.placedAt) > 0 ? Number(data.placedAt) : 0
+    };
+    updateRunButtonState();
+  }
+
+  async function refreshPhotoshopDocumentStatus(options = {}) {
+    const state = modules.state.state;
+    if (!modules.runtime.isPluginRuntime()) return null;
+    try {
+      const info = await modules.runtime.callHost("photoshop.getActiveDocumentInfo", []);
+      state.currentDocumentInfo = info && typeof info === "object" ? info : null;
+      if (!options.quiet && info && info.ok) modules.ui.logToWorkspace(`Photoshop 当前文档：${info.title} (#${info.documentId})`, "info");
+      return state.currentDocumentInfo;
+    } catch (_) {
+      state.currentDocumentInfo = null;
+      return null;
+    }
+  }
+
+  async function captureSourceDocumentInfo() {
+    if (!modules.runtime.isPluginRuntime()) return null;
+    return refreshPhotoshopDocumentStatus({ quiet: true });
+  }
+
+  function resolveSourceDocumentFromImageInputs(app, formValues, fallbackDocument = null) {
+    const imageInputs = findImageInputs(app);
+    const values = formValues && typeof formValues === "object" ? formValues : {};
+
+    const resolveFromInput = (input) => {
+      const key = String((input && input.key) || "").trim();
+      if (!key) return null;
+      const asset = values[key];
+      if (!hasImageAsset(asset)) return null;
+      const assetDocument = cloneDocumentInfo(asset.document);
+      if (assetDocument && assetDocument.hasActiveDocument && Number(assetDocument.documentId) > 0) {
+        return assetDocument;
+      }
+      const documentId = Number(asset.documentId) || 0;
+      if (documentId <= 0) return null;
+      return {
+        ok: true,
+        hasActiveDocument: true,
+        documentId,
+        title: assetDocument && assetDocument.title ? assetDocument.title : "Captured Document",
+        width: assetDocument && Number.isFinite(Number(assetDocument.width)) ? Number(assetDocument.width) : null,
+        height: assetDocument && Number.isFinite(Number(assetDocument.height)) ? Number(assetDocument.height) : null,
+        selectionBounds:
+          cloneSelectionBounds(asset.selectionBounds) ||
+          cloneSelectionBounds(assetDocument && assetDocument.selectionBounds)
+      };
+    };
+
+    for (const input of imageInputs) {
+      const sourceDocument = resolveFromInput(input);
+      if (sourceDocument) return sourceDocument;
+    }
+
+    return cloneDocumentInfo(fallbackDocument);
+  }
+
+  async function captureCurrentDocumentImage() {
+    if (!modules.runtime.isPluginRuntime()) throw new Error("浏览器预览模式下无法捕获 Photoshop 图像");
+    const settings = getImageCaptureSettings();
+    logImageCaptureTrace("准备调用宿主捕获", settings);
+    const captured = await modules.runtime.callHost("photoshop.captureDocumentPreview", [settings], { timeoutMs: 30000 });
+    logImageCaptureTrace("宿主已返回捕获结果", {
+      ok: Boolean(captured && captured.ok),
+      width: captured && captured.width,
+      height: captured && captured.height,
+      hasBase64: Boolean(captured && String(captured.base64 || "").trim()),
+      hasDataUrl: Boolean(captured && String(captured.dataUrl || "").trim()),
+      uploadBytes: captured && captured.uploadBytes,
+      uploadWidth: captured && captured.uploadWidth,
+      uploadHeight: captured && captured.uploadHeight,
+      uploadQuality: captured && captured.uploadQuality
+    });
+    const asset = pushCapturedAsset(captured);
+    if (!asset) {
+      throw new Error("宿主已返回结果，但未生成可用预览资源");
+    }
+    modules.ui.logToWorkspace(
+      `已捕获 Photoshop 文档图像：预览 ${asset.width}x${asset.height}，上传 ${asset.uploadWidth || "-"}x${asset.uploadHeight || "-"} · ${(asset.uploadBytes || 0) / (1024 * 1024) > 0 ? `${((asset.uploadBytes || 0) / (1024 * 1024)).toFixed(2)}MB` : "-"}`,
+      "success"
+    );
+    renderWorkspace();
+    return asset;
+  }
+
+  async function handleCaptureFieldClick(actionTarget) {
+    const key = actionTarget && actionTarget.getAttribute("data-form-key");
+    if (!key) return;
+
+    const triggerButton =
+      actionTarget.matches("button")
+        ? actionTarget
+        : actionTarget.querySelector('.image-capture-primary-btn[data-action="capture-field-image"][data-form-key]');
+
+    const card = actionTarget.closest(".image-capture-field-card");
+    if ((triggerButton && triggerButton.disabled) || (card && card.dataset.captureBusy === "true")) return;
+
+    if (triggerButton) triggerButton.disabled = true;
+    if (card) card.dataset.captureBusy = "true";
+
+    try {
+      logImageCaptureTrace("收到点击事件", {
+        key,
+        trigger: actionTarget.matches("button") ? "button" : "card"
+      });
+      const asset = await captureAndAssignToInput(key);
+      modules.ui.logToWorkspace(
+        `已捕获并写入字段：${key} (${asset.capturedFromSelection ? "选区" : "文档"})`,
+        "success"
+      );
+    } catch (error) {
+      modules.ui.logToWorkspace(`图像捕获失败：${error.message}`, "error");
+    } finally {
+      if (card) delete card.dataset.captureBusy;
+      if (triggerButton) triggerButton.disabled = false;
+    }
+  }
+
+  function isMissingRequiredValue(input, value) {
+    if (typeof value === "boolean") return false;
+    if (isImageInput(input)) return !hasImageFieldValue(value);
+    if (hasImageAsset(value)) return false;
+    if (value && typeof value === "object") return true;
+    return String(value ?? "").trim() === "";
+  }
+
+  function isRequiredInput(input) {
+    if (input && input.required) return true;
+    return isImageInput(input) && getImageInputEmptyBehavior(input) === "require";
+  }
+
+  function validateRunPayload() {
+    const state = modules.state.state;
+    const app = state.currentApp;
+    if (!app) throw new Error("请先选择一个应用");
+    collectFormValuesFromDom();
+    const effectiveValues = applyAutoFillEmptyImageInputs(app, state.formValues, { quiet: true });
+    const missing = (Array.isArray(app.inputs) ? app.inputs : [])
+      .filter(isRequiredInput)
+      .filter((input) => isMissingRequiredValue(input, effectiveValues[input.key]));
+    if (missing.length > 0) throw new Error(`请先填写必填项：${missing.map((item) => item.label || item.key).join("、")}`);
+  }
+
+  function validateAppValues(app, values) {
+    const effectiveValues = applyAutoFillEmptyImageInputs(app, values, { quiet: true });
+    const missing = (Array.isArray(app && app.inputs) ? app.inputs : [])
+      .filter(isRequiredInput)
+      .filter((input) => isMissingRequiredValue(input, effectiveValues[input.key]));
+    if (missing.length > 0) throw new Error(`请先填写必填项：${missing.map((item) => item.label || item.key).join("、")}`);
+    return effectiveValues;
+  }
+
+  function findQuickEntryApp(entry) {
+    const appRef = entry && entry.appRef ? entry.appRef : {};
+    const savedAppId = String(appRef.savedAppId || "").trim();
+    const runningHubAppId = String(appRef.appId || "").trim();
+    return (
+      modules.state.state.apps.find((app) => savedAppId && String(app.id || "") === savedAppId) ||
+      modules.state.state.apps.find((app) => runningHubAppId && String(modules.state.resolveAppId(app)) === runningHubAppId) ||
+      null
+    );
+  }
+
+  function getQuickEntryImageInput(entry, app) {
+    const imageInputs = findImageInputs(app);
+    if (imageInputs.length === 0) return null;
+    const bindings = Array.isArray(entry && entry.imageBindings) ? entry.imageBindings : [];
+    for (const binding of bindings) {
+      const key = String((binding && binding.inputKey) || "").trim();
+      const matched = imageInputs.find((input) => String(input.key || "") === key);
+      if (matched) return matched;
+    }
+    return imageInputs.find((input) => input.required) || imageInputs[0] || null;
+  }
+
+  function buildQuickRunPayload(entry, app, values) {
+    const currentAppId = modules.state.resolveAppId(app) || String(entry.appRef && entry.appRef.appId || "").trim();
+    const payload = {
+      appId: currentAppId,
+      appName: String((entry && entry.title) || modules.state.getAppDisplayName(app)),
+      app: {
+        id: app.id,
+        appId: currentAppId,
+        name: app.name,
+        inputs: Array.isArray(app.inputs) ? app.inputs : []
+      },
+      apiKey: modules.state.state.settings.apiKey || "",
+      inputs: normalizePayloadInputs(app, values),
+      settings: {
+        pollInterval: modules.state.state.settings.pollInterval,
+        timeout: modules.state.state.settings.timeout,
+        maxConcurrentTasks: modules.state.state.settings.maxConcurrentTasks,
+        autoFillEmptyImageInputs: modules.state.state.settings.autoFillEmptyImageInputs === true
+      }
+    };
+    modules.state.state.lastRunPayload = payload;
+    return payload;
+  }
+
+  async function ensureSelectionForQuickEntry(entry) {
+    const docInfo = await refreshPhotoshopDocumentStatus({ quiet: true });
+    if (!docInfo || !docInfo.hasActiveDocument) {
+      throw new Error("请先打开 Photoshop 文档，再运行快捷入口。");
+    }
+    if (!cloneSelectionBounds(docInfo.selectionBounds)) {
+      const title = String((entry && entry.title) || "该快捷入口").trim() || "该快捷入口";
+      throw new Error(`未检测到 Photoshop 选区。\n请先框选要处理的区域，再运行“${title}”。`);
+    }
+    return docInfo;
+  }
+
+  async function runQuickEntry(entryId) {
+    const entry = modules.state.state.quickEntries.find((item) => String(item.id || "") === String(entryId || ""));
+    if (!entry) throw new Error("未找到快捷入口");
+    const app = findQuickEntryApp(entry);
+    if (!app) throw new Error(`快捷入口引用的应用不存在：${entry.appRef && entry.appRef.appName ? entry.appRef.appName : entry.title}`);
+    if (!modules.runtime.isPluginRuntime()) throw new Error("浏览器预览模式下无法运行快捷入口");
+    if (!modules.state.state.settings.apiKey) throw new Error("请先在设置页保存 RunningHub API Key");
+    if (!modules.state.resolveAppId(app)) throw new Error("快捷入口引用的应用缺少有效的 appId，请重新保存应用后再创建快捷入口");
+    if (getActiveRunningTasks().length >= getMaxConcurrentTasks()) {
+      throw new Error(`已达到最大并发数 ${getMaxConcurrentTasks()}，请等待部分任务完成后再继续发送。`);
+    }
+    if (isRunCooldownActive()) throw new Error("请不要短时间连续点击运行按钮，稍后再试。");
+
+    const imageInput = getQuickEntryImageInput(entry, app);
+    if (!imageInput) throw new Error("快捷入口引用的应用没有可绑定的图片字段");
+    await ensureSelectionForQuickEntry(entry);
+
+    markRunCooldown();
+    clearLastResult();
+    const asset = await captureCurrentDocumentImage();
+    const values = {
+      ...modules.state.buildDefaultFormValues(app),
+      ...(entry.inputValues && typeof entry.inputValues === "object" ? entry.inputValues : {}),
+      [String(imageInput.key || "")]: cloneCaptureAsset(asset)
+    };
+    const effectiveValues = validateAppValues(app, values);
+    const payload = buildQuickRunPayload(entry, app, effectiveValues);
+    const sourceDocument = resolveSourceDocumentFromImageInputs(app, effectiveValues, asset.document || null);
+    await modules.quickEntries.markQuickEntryRan(entry.id);
+    startRunTaskFlow(payload, sourceDocument);
+  }
+
+  function buildAutoPlacementPayload(result) {
+    const sourceDocument = result && result.sourceDocument && typeof result.sourceDocument === "object" ? result.sourceDocument : null;
+    const selectionBounds = sourceDocument && sourceDocument.selectionBounds ? sourceDocument.selectionBounds : null;
+    const documentBounds = getDocumentCanvasBounds(sourceDocument);
+    const targetBounds = selectionBounds || documentBounds || null;
+    const useFullDocumentBounds = !selectionBounds && !!documentBounds;
+    return {
+      url: result && result.outputUrl ? result.outputUrl : "",
+      taskId: result && result.taskId ? result.taskId : "",
+      targetDocumentId: sourceDocument && sourceDocument.hasActiveDocument ? sourceDocument.documentId : null,
+      targetBounds,
+      applyMask: Boolean(selectionBounds),
+      fitMode: useFullDocumentBounds ? "stretch" : "contain",
+      layerName: getResultDefaultLayerName()
+    };
+  }
+
+  function isAutoPlacementBlockedError(error) {
+    const message = String((error && error.message) || error || "").toLowerCase();
+    if (!message) return false;
+    return (
+      message.includes("modal") ||
+      message.includes("executeasmodal") ||
+      message.includes("host is in a modal state") ||
+      message.includes("photoshop is busy") ||
+      message.includes("another modal") ||
+      message.includes("command is currently unavailable") ||
+      message.includes("the object is currently in use")
+    );
+  }
+
+  function isAutoPlacementRetryableError(error) {
+    if (isAutoPlacementBlockedError(error)) return true;
+    const message = String((error && error.message) || error || "").toLowerCase();
+    if (!message) return false;
+    return (
+      message.includes("failed to download result") ||
+      message.includes("download") ||
+      message.includes("timeout") ||
+      message.includes("timed out") ||
+      message.includes("network") ||
+      message.includes("fetch failed") ||
+      message.includes("failed to fetch") ||
+      message.includes("load failed") ||
+      /http (408|409|425|429|5\d\d)/.test(message) ||
+      message.includes("econnreset") ||
+      message.includes("enotfound") ||
+      message.includes("etimedout") ||
+      message.includes("socket") ||
+      message.includes("temporarily unavailable")
+    );
+  }
+
+  function schedulePendingAutoPlacementRetry(delayMs = 4000) {
+    if (autoPlacementRetryTimer || pendingAutoPlacements.size === 0) return;
+    autoPlacementRetryTimer = window.setTimeout(() => {
+      autoPlacementRetryTimer = 0;
+      void flushPendingAutoPlacements();
+    }, Math.max(1000, Number(delayMs) || 4000));
+  }
+
+  function queueAutoPlacement(result) {
+    if (!result || !result.outputUrl) return null;
+    const taskId = String(result.taskId || "").trim() || `placement-${Date.now()}`;
+    pendingAutoPlacements.set(taskId, {
+      ...result,
+      taskId,
+      queuedAt: Date.now(),
+      attempts: Number((pendingAutoPlacements.get(taskId) && pendingAutoPlacements.get(taskId).attempts) || 0)
+    });
+    schedulePendingAutoPlacementRetry();
+    return pendingAutoPlacements.get(taskId);
+  }
+
+  async function flushPendingAutoPlacements() {
+    if (autoPlacementProcessing || pendingAutoPlacements.size === 0 || !modules.runtime.isPluginRuntime()) return;
+    autoPlacementProcessing = true;
+    try {
+      for (const [taskId, queued] of Array.from(pendingAutoPlacements.entries())) {
+        try {
+          const placementPayload = buildAutoPlacementPayload(queued);
+          const response = await modules.runtime.callHost("photoshop.placeResultFromUrl", [placementPayload], { timeoutMs: 60000 });
+          pendingAutoPlacements.delete(taskId);
+          modules.state.state.lastResult.placedAt = Date.now();
+          if (response && response.document) modules.state.state.currentDocumentInfo = response.document;
+          upsertRunningTask({
+            taskId,
+            remoteTaskId: taskId,
+            detail:
+              response && response.documentId
+                ? `任务已完成，并已在 Photoshop 空闲后自动贴回文档 #${response.documentId}。`
+                : "任务已完成，并已在 Photoshop 空闲后自动贴回。"
+          });
+          modules.ui.logToWorkspace(`返图已恢复执行并贴回 Photoshop：${taskId}`, "success");
+        } catch (error) {
+          if (isAutoPlacementRetryableError(error) && Number(queued.attempts || 0) + 1 < AUTO_PLACEMENT_MAX_TEMP_FAILURES) {
+            const attempts = Number(queued.attempts || 0) + 1;
+            const message = error && error.message ? error.message : String(error || "自动贴回 Photoshop 暂不可用");
+            pendingAutoPlacements.set(taskId, {
+              ...queued,
+              attempts
+            });
+            upsertRunningTask({
+              taskId,
+              remoteTaskId: taskId,
+              detail: `任务已完成，返图暂未成功：${message}，稍后自动重试（${attempts}/${AUTO_PLACEMENT_MAX_TEMP_FAILURES}）。`
+            });
+            continue;
+          }
+          pendingAutoPlacements.delete(taskId);
+          const message = error && error.message ? error.message : String(error || "自动贴回 Photoshop 失败");
+          upsertRunningTask({
+            taskId,
+            remoteTaskId: taskId,
+            detail: `任务已完成，但自动贴回失败：${message}`
+          });
+          modules.ui.logToWorkspace(`返图重试已停止：${message}`, "warn");
+        }
+      }
+    } finally {
+      autoPlacementProcessing = false;
+      if (pendingAutoPlacements.size > 0) {
+        schedulePendingAutoPlacementRetry(4000);
+      }
+    }
+  }
+
+  async function autoPlaceResult(result) {
+    if (!result || !result.outputUrl) throw new Error("当前没有可自动贴回 Photoshop 的结果");
+    if (!modules.runtime.isPluginRuntime()) {
+      modules.ui.logToWorkspace(`浏览器预览模式不会自动贴回结果，输出地址：${result.outputUrl}`, "info");
+      return null;
+    }
+    await refreshPhotoshopDocumentStatus({ quiet: true });
+    const placementPayload = buildAutoPlacementPayload(result);
+    let response = null;
+    try {
+      response = await modules.runtime.callHost("photoshop.placeResultFromUrl", [placementPayload], { timeoutMs: 60000 });
+    } catch (error) {
+      if (isAutoPlacementRetryableError(error)) {
+        queueAutoPlacement(result);
+        const retryMessage = error && error.message ? error.message : String(error || "自动贴回 Photoshop 暂不可用");
+        return {
+          ok: false,
+          queued: true,
+          blocked: isAutoPlacementBlockedError(error),
+          message: isAutoPlacementBlockedError(error)
+            ? "Photoshop 当前正在执行液化或其他模态操作，返图已暂停，待可执行时会自动继续。"
+            : `返图暂未成功：${retryMessage}，稍后会自动重试。`
+        };
+      }
+      throw error;
+    }
+    modules.state.state.lastResult.placedAt = Date.now();
+    if (response && response.document) modules.state.state.currentDocumentInfo = response.document;
+    const sourceDocument = result.sourceDocument;
+    const placementSummary = sourceDocument && sourceDocument.selectionBounds
+      ? `已按原选区 ${formatSelectionLabel(sourceDocument.selectionBounds)} 自动贴回`
+      : "已自动贴回源文档";
+    modules.ui.logToWorkspace(`${placementSummary}，文档 #${response.documentId}，图层：${response.layerName || placementPayload.layerName}`, "success");
+    return response;
+  }
+
+  async function autoPlaceLastResult() {
+    return autoPlaceResult(modules.state.state.lastResult);
+  }
+
+  function markRunCooldown() {
+    runButtonCooldownUntil = Date.now() + RUN_BUTTON_COOLDOWN_MS;
+    updateRunButtonState();
+    window.setTimeout(() => {
+      updateRunButtonState();
+    }, RUN_BUTTON_COOLDOWN_MS + 80);
+  }
+
+  async function startRunTaskFlow(payload, sourceDocument) {
+    const statusLabel = "RunningHub";
+    const tempTaskId = createLocalTaskId();
+    let activeTaskId = tempTaskId;
+    let activeRemoteTaskId = "";
+    let submissionAccountSnapshot = getCurrentAccountSnapshot();
+    if (modules.settings && typeof modules.settings.refreshAccountSummary === "function") {
+      try {
+        const account = await modules.settings.refreshAccountSummary({ quiet: true, force: true });
+        submissionAccountSnapshot = account && account.ok ? getCurrentAccountSnapshot() : submissionAccountSnapshot;
+      } catch (_) {
+        submissionAccountSnapshot = getCurrentAccountSnapshot();
+      }
+    }
+    upsertRunningTask({
+      taskId: tempTaskId,
+      remoteTaskId: "",
+      provider: payload.provider || "",
+      appName: payload.appName,
+      status: "submitting",
+      detail: "正在提交到 RunningHub...",
+      accountSnapshot: submissionAccountSnapshot,
+      sourceDocument,
+      createdAt: Date.now(),
+      submittedAt: Date.now()
+    });
+
+    try {
+      modules.ui.logToWorkspace(
+        `[运行提交] provider=${payload.provider || "runninghub"} appId=${payload.appId} appName=${payload.appName || "-"} inputCount=${Object.keys(payload.inputs || {}).length}`,
+        "info"
+      );
+
+      const submitMethod = "runninghub.submitTask";
+      const pollMethod = "runninghub.pollTask";
+      const submitResult = await modules.runtime.callHost(submitMethod, [payload], {
+        timeoutMs: Math.max(10000, Number(payload.settings.timeout || 180) * 1000 + 5000)
+      });
+
+      const remoteTaskId = String(submitResult.taskId || "").trim();
+      activeTaskId = remoteTaskId || tempTaskId;
+      activeRemoteTaskId = remoteTaskId;
+      modules.ui.logToWorkspace(`任务已提交：${remoteTaskId}`, "success");
+      replaceRunningTaskId(tempTaskId, {
+        taskId: remoteTaskId,
+        remoteTaskId,
+        appName: payload.appName,
+        status: "running",
+        detail: `任务已提交，正在等待 ${statusLabel} 返回结果。`,
+        sourceDocument,
+        submittedAt: Date.now()
+      });
+      scheduleAccountSummaryRefresh(600);
+
+      const pollResult = await modules.runtime.callHost(
+        pollMethod,
+        [{ apiKey: payload.apiKey, taskId: remoteTaskId, settings: payload.settings }],
+        { timeoutMs: Math.max(15000, Number(payload.settings.timeout || 180) * 1000 + 15000) }
+      );
+
+      if (pollResult && pollResult.failed) {
+        const finishedAt = Date.now();
+        const failedMessage = normalizeTaskFailureMessage(String(pollResult.message || "任务执行失败").trim(), {
+          provider: payload.provider || "",
+          appName: payload.appName
+        });
+        const failureLabel = getTaskFailureLabel({
+          status: pollResult.status || "failed",
+          errorMessage: failedMessage,
+          detail: failedMessage
+        });
+        upsertRunningTask({
+          taskId: remoteTaskId,
+          remoteTaskId,
+          appName: payload.appName,
+          status: "failed",
+          detail: failedMessage,
+          errorMessage: failedMessage,
+          charge: pollResult.charge,
+          balanceCharge: pollResult.balanceCharge,
+          coinsCharge: pollResult.coinsCharge,
+          chargeDisplay: pollResult.chargeDisplay,
+          failureLabel,
+          sourceDocument,
+          finishedAt
+        });
+        await refreshAccountAndPatchTaskCharge(remoteTaskId);
+        modules.ui.logToWorkspace(`任务失败：${failureLabel || failedMessage}`, "error");
+        return;
+      }
+
+      if (pollResult && pollResult.timedOut) {
+        const timeoutDetail = pollResult.stillRunning
+          ? `本地等待超时，但 ${statusLabel} 状态仍为 ${pollResult.status || "RUNNING"}，已切换为后台追踪。`
+          : `本地等待超时，当前状态：${pollResult.status || "未知"}。已切换为后台追踪继续确认。`;
+        upsertRunningTask({
+          taskId: remoteTaskId,
+          remoteTaskId,
+          appName: payload.appName,
+          status: pollResult.stillRunning ? "remote-running" : "tracking",
+          detail: timeoutDetail,
+          sourceDocument
+        });
+        modules.ui.logToWorkspace(timeoutDetail, "warn");
+        startTaskStatusTracking(remoteTaskId, payload, sourceDocument);
+        return;
+      }
+
+      const completedAt = Date.now();
+      upsertRunningTask({
+        taskId: remoteTaskId,
+        remoteTaskId,
+        appName: payload.appName,
+        status: "placing",
+        detail: "任务已完成，结果已返回。",
+        charge: pollResult && pollResult.charge,
+        balanceCharge: pollResult && pollResult.balanceCharge,
+        coinsCharge: pollResult && pollResult.coinsCharge,
+        chargeDisplay: pollResult && pollResult.chargeDisplay,
+        outputUrl: String(pollResult.outputUrl || "").trim(),
+        sourceDocument,
+        finishedAt: completedAt
+      });
+      await refreshAccountAndPatchTaskCharge(remoteTaskId);
+      setLastResult({
+        appName: payload.appName,
+        sourceDocument,
+        outputUrl: pollResult.outputUrl,
+        taskId: remoteTaskId
+      });
+      modules.ui.logToWorkspace(`任务已完成，结果地址：${pollResult.outputUrl}`, "success");
+      let placementResponse = null;
+      try {
+        placementResponse = await autoPlaceResult({
+          appName: payload.appName,
+          sourceDocument,
+          outputUrl: pollResult.outputUrl,
+          taskId: remoteTaskId
+        });
+        if (placementResponse && placementResponse.queued) {
+          upsertRunningTask({
+            taskId: remoteTaskId,
+            remoteTaskId,
+            appName: payload.appName,
+            status: "placing",
+            detail: "任务已完成，但 Photoshop 当前正忙，返图已暂停，稍后会自动继续贴回。"
+          });
+          return;
+        }
+      } catch (placementError) {
+        const placementMessage =
+          placementError && placementError.message
+            ? placementError.message
+            : String(placementError || "自动贴回 Photoshop 失败");
+        modules.ui.logToWorkspace(`任务已完成，但自动贴回失败：${placementMessage}`, "warn");
+      }
+      upsertRunningTask({
+        taskId: remoteTaskId,
+        remoteTaskId,
+        appName: payload.appName,
+        status: "succeeded",
+        detail:
+          placementResponse && placementResponse.documentId
+            ? `任务已完成，并已自动贴回 Photoshop 文档 #${placementResponse.documentId}。`
+            : "任务已完成，可在任务结果地址基础上手动继续处理。"
+      });
+    } catch (error) {
+      const message = error && error.message ? error.message : String(error || "任务执行失败");
+      const rawMessage = String(message).trim();
+      const normalizedMessage = normalizeTaskFailureMessage(rawMessage, {
+        provider: payload.provider || "",
+        appName: payload.appName
+      });
+      const cancelled = /cancel/i.test(rawMessage);
+      if (activeRemoteTaskId && !cancelled && isTransientTaskErrorMessage(rawMessage)) {
+        const retryDetail = `网络波动或状态查询暂不可用：${normalizedMessage}。已保留 taskId，并切换为后台追踪继续确认 ${statusLabel} 结果。`;
+        upsertRunningTask({
+          taskId: activeTaskId,
+          remoteTaskId: activeRemoteTaskId,
+          appName: payload.appName,
+          status: "tracking",
+          detail: retryDetail,
+          errorMessage: "",
+          sourceDocument
+        });
+        modules.ui.logToWorkspace(`${retryDetail} 远端任务可能仍在运行。`, "warn");
+        startTaskStatusTracking(activeRemoteTaskId, payload, sourceDocument);
+        return;
+      }
+      const failureLabel = getTaskFailureLabel({
+        status: cancelled ? "cancelled" : "failed",
+        errorMessage: normalizedMessage,
+        detail: normalizedMessage
+      });
+      if (cancelled && activeRemoteTaskId) {
+        stopTaskStatusTracking(activeRemoteTaskId);
+        pendingAutoPlacements.delete(activeRemoteTaskId);
+      }
+      upsertRunningTask({
+        taskId: activeTaskId,
+        remoteTaskId: activeRemoteTaskId,
+        appName: payload.appName,
+        status: cancelled ? "cancelled" : "failed",
+        detail: cancelled ? "任务已取消。" : normalizedMessage,
+        errorMessage: cancelled ? "" : normalizedMessage,
+        failureLabel,
+        sourceDocument,
+        finishedAt: Date.now()
+      });
+      scheduleAccountSummaryRefresh();
+      modules.ui.logToWorkspace(normalizedMessage, cancelled ? "warn" : "error");
+    }
+  }
+  function bindWorkspaceActions() {
+    const runButton = modules.runtime.getById("btnRun");
+    const dynamicInputContainer = modules.runtime.getById("dynamicInputContainer");
+    const createQuickEntryButton = modules.runtime.getById("btnCreateQuickEntry");
+    const quickEntryNameTitle = modules.runtime.getById("quickEntryNameTitle");
+    const quickEntryNameInput = modules.runtime.getById("quickEntryNameInput");
+    const quickEntryNameClose = modules.runtime.getById("quickEntryNameModalClose");
+    const quickEntryNameCancel = modules.runtime.getById("btnCancelQuickEntryName");
+    const quickEntryNameSave = modules.runtime.getById("btnSaveQuickEntryName");
+    const quickEntryNameHint = modules.runtime.getById("quickEntryNameHint");
+    const quickEntryDeleteClose = modules.runtime.getById("quickEntryDeleteModalClose");
+    const quickEntryDeleteCancel = modules.runtime.getById("btnCancelQuickEntryDelete");
+    const quickEntryDeleteConfirm = modules.runtime.getById("btnConfirmQuickEntryDelete");
+    const quickEntryDeleteHint = modules.runtime.getById("quickEntryDeleteHint");
+    const quickEntryNoticeTitle = modules.runtime.getById("quickEntryNoticeTitle");
+    const quickEntryNoticeHint = modules.runtime.getById("quickEntryNoticeHint");
+    const quickEntryNoticeClose = modules.runtime.getById("quickEntryNoticeModalClose");
+    const quickEntryNoticeConfirm = modules.runtime.getById("btnConfirmQuickEntryNotice");
+    const quickEntryDialogState = {
+      nameMode: "create",
+      targetEntryId: "",
+      deleteEntryId: ""
+    };
+
+    function getQuickEntryNoticeTitle(message) {
+      if (/未检测到 Photoshop 选区/.test(message)) return "运行前需要选区";
+      if (/请先打开 Photoshop 文档/.test(message)) return "需要打开文档";
+      return "快捷入口无法运行";
+    }
+
+    function openQuickEntryNoticeModal(message) {
+      const notice = String(message || "快捷入口无法运行，请检查当前 Photoshop 状态后重试。").trim();
+      if (quickEntryNoticeTitle) quickEntryNoticeTitle.textContent = getQuickEntryNoticeTitle(notice);
+      if (quickEntryNoticeHint) modules.runtime.setSummaryStatus(quickEntryNoticeHint, notice, "warn");
+      setModalOpen("quickEntryNoticeModal", true);
+      window.setTimeout(() => quickEntryNoticeConfirm && quickEntryNoticeConfirm.focus(), 0);
+    }
+
+    function closeQuickEntryNoticeModal() {
+      setModalOpen("quickEntryNoticeModal", false);
+    }
+
+    function openQuickEntryNameModal() {
+      collectFormValuesFromDom();
+      if (!modules.state.state.currentApp) {
+        modules.ui.logToWorkspace("请先选择一个应用，再保存快捷入口。", "warn");
+        return;
+      }
+      quickEntryDialogState.nameMode = "create";
+      quickEntryDialogState.targetEntryId = "";
+      if (quickEntryNameTitle) quickEntryNameTitle.textContent = "添加到快捷入口";
+      if (quickEntryNameInput) {
+        quickEntryNameInput.value = modules.state.getAppDisplayName(modules.state.state.currentApp);
+      }
+      if (quickEntryNameSave) quickEntryNameSave.textContent = "保存";
+      if (quickEntryNameHint) {
+        modules.runtime.setSummaryStatus(quickEntryNameHint, "将保存当前应用和全部非图片参数。运行时会要求先框选 Photoshop 区域。", "info");
+      }
+      setModalOpen("quickEntryNameModal", true);
+      window.setTimeout(() => quickEntryNameInput && quickEntryNameInput.focus(), 0);
+    }
+
+    function closeQuickEntryNameModal() {
+      setModalOpen("quickEntryNameModal", false);
+    }
+
+    function openQuickEntryRenameModal(entry) {
+      if (!entry) return;
+      quickEntryDialogState.nameMode = "rename";
+      quickEntryDialogState.targetEntryId = String(entry.id || "");
+      if (quickEntryNameTitle) quickEntryNameTitle.textContent = "重命名快捷入口";
+      if (quickEntryNameInput) quickEntryNameInput.value = String(entry.title || "");
+      if (quickEntryNameSave) quickEntryNameSave.textContent = "保存";
+      if (quickEntryNameHint) {
+        modules.runtime.setSummaryStatus(quickEntryNameHint, "只修改快捷入口名称，不改变保存的应用和参数。", "info");
+      }
+      setModalOpen("quickEntryNameModal", true);
+      window.setTimeout(() => {
+        if (!quickEntryNameInput) return;
+        quickEntryNameInput.focus();
+        quickEntryNameInput.select();
+      }, 0);
+    }
+
+    function openQuickEntryDeleteModal(entry) {
+      if (!entry) return;
+      quickEntryDialogState.deleteEntryId = String(entry.id || "");
+      if (quickEntryDeleteHint) {
+        modules.runtime.setSummaryStatus(quickEntryDeleteHint, `确定删除快捷入口“${entry.title || "未命名快捷入口"}”吗？这个操作不会删除应用卡片或提示词。`, "warn");
+      }
+      setModalOpen("quickEntryDeleteModal", true);
+    }
+
+    function closeQuickEntryDeleteModal() {
+      quickEntryDialogState.deleteEntryId = "";
+      setModalOpen("quickEntryDeleteModal", false);
+    }
+
+    async function saveQuickEntryFromModal() {
+      if (!quickEntryNameInput) return;
+      try {
+        if (quickEntryDialogState.nameMode === "rename") {
+          const entry = await modules.quickEntries.renameQuickEntry(quickEntryDialogState.targetEntryId, quickEntryNameInput.value);
+          modules.runtime.setSummaryStatus(quickEntryNameHint, `快捷入口已重命名：${entry.title}`, "success");
+          modules.ui.logToWorkspace(`快捷入口已重命名：${entry.title}`, "success");
+        } else {
+          const entry = await modules.quickEntries.createFromCurrentApp(quickEntryNameInput.value);
+          modules.runtime.setSummaryStatus(quickEntryNameHint, `快捷入口已保存：${entry.title}`, "success");
+          modules.ui.logToWorkspace(`快捷入口已保存：${entry.title}`, "success");
+        }
+        closeQuickEntryNameModal();
+      } catch (error) {
+        modules.runtime.setSummaryStatus(quickEntryNameHint, `${quickEntryDialogState.nameMode === "rename" ? "重命名" : "保存"}失败：${error.message}`, "error");
+        modules.ui.logToWorkspace(`快捷入口保存失败：${error.message}`, "error");
+      }
+    }
+
+    if (dynamicInputContainer) {
+      dynamicInputContainer.addEventListener("input", (event) => {
+        const element = event.target;
+        if (!element || !element.matches("[data-form-key]")) return;
+        const key = element.getAttribute("data-form-key");
+        if (!key) return;
+        if (element.matches('input[type="checkbox"]')) {
+          modules.state.state.formValues[key] = Boolean(element.checked);
+          if (modules.aiOptimize && typeof modules.aiOptimize.handleWorkspacePromptChange === "function") {
+            modules.aiOptimize.handleWorkspacePromptChange(key, modules.state.state.formValues[key]);
+          }
+          return;
+        }
+        const inputMeta = (modules.state.state.currentApp?.inputs || []).find((item) => String(item.key || "") === key);
+        if (!inputMeta) {
+          modules.state.state.formValues[key] = element.value;
+          return;
+        }
+        if (isImageInput(inputMeta)) return;
+        const nextValue = getNormalizedFieldValue(inputMeta, element.value);
+        if (inputMeta.allowCustom && String(nextValue) === "__custom__") {
+          const customKey = String(inputMeta.customKey || `${key}Custom`);
+          modules.state.state.formValues[key] = String(modules.state.state.formValues[customKey] || "").trim();
+        } else {
+          modules.state.state.formValues[key] = nextValue;
+        }
+        if (modules.aiOptimize && typeof modules.aiOptimize.handleWorkspacePromptChange === "function") {
+          modules.aiOptimize.handleWorkspacePromptChange(key, nextValue);
+        }
+      });
+
+      dynamicInputContainer.addEventListener("change", (event) => {
+        const element = event.target;
+        if (!element || !element.matches("[data-form-key]")) return;
+        const key = element.getAttribute("data-form-key");
+        if (!key) return;
+        if (element.matches('input[type="checkbox"]')) {
+          modules.state.state.formValues[key] = Boolean(element.checked);
+          if (modules.aiOptimize && typeof modules.aiOptimize.handleWorkspacePromptChange === "function") {
+            modules.aiOptimize.handleWorkspacePromptChange(key, modules.state.state.formValues[key]);
+          }
+          return;
+        }
+        const inputMeta = (modules.state.state.currentApp?.inputs || []).find((item) => String(item.key || "") === key);
+        if (!inputMeta) {
+          modules.state.state.formValues[key] = element.value;
+          return;
+        }
+        if (isImageInput(inputMeta)) return;
+        const nextValue = getNormalizedFieldValue(inputMeta, element.value);
+        if (inputMeta.allowCustom && String(nextValue) === "__custom__") {
+          const customKey = String(inputMeta.customKey || `${key}Custom`);
+          modules.state.state.formValues[key] = String(modules.state.state.formValues[customKey] || "").trim();
+        } else {
+          modules.state.state.formValues[key] = nextValue;
+        }
+        if (modules.aiOptimize && typeof modules.aiOptimize.handleWorkspacePromptChange === "function") {
+          modules.aiOptimize.handleWorkspacePromptChange(key, nextValue);
+        }
+        if (isNumericInput(inputMeta) && element.matches('input[type="number"]')) {
+          element.value = formatNumericInputValue(inputMeta, nextValue);
+        }
+        if (inputMeta.allowCustom) {
+          renderWorkspace();
+        }
+      });
+
+      dynamicInputContainer.addEventListener("click", (event) => {
+        const actionTarget = event.target && event.target.closest("[data-action][data-form-key]");
+        if (!actionTarget) return;
+        const action = actionTarget.getAttribute("data-action");
+        const key = actionTarget.getAttribute("data-form-key");
+        if (!action || !key) return;
+
+        if (action === "open-template-picker") {
+          modules.templates.openTemplatePicker({ mode: "multiple", maxSelection: 5, targetKey: key });
+          return;
+        }
+
+        if (action === "open-ai-optimize") {
+          event.preventDefault();
+          modules.aiOptimize.openModal(key);
+          return;
+        }
+
+        if (action === "clear-captured-image") {
+          event.preventDefault();
+          event.stopPropagation();
+          clearImageInputValue(key);
+          modules.ui.logToWorkspace(`已清除字段图像：${key}`, "info");
+          return;
+        }
+
+        if (action === "capture-field-image") {
+          event.preventDefault();
+          handleCaptureFieldClick(actionTarget);
+        }
+      });
+
+      dynamicInputContainer.addEventListener("click", async (event) => {
+        const actionTarget = event.target && event.target.closest("[data-action][data-quick-entry-id]");
+        if (!actionTarget) return;
+        const action = actionTarget.getAttribute("data-action");
+        const entryId = actionTarget.getAttribute("data-quick-entry-id");
+        if (!action || !entryId) return;
+
+        if (action === "run-quick-entry") {
+          actionTarget.dataset.submitting = "true";
+          updateRunButtonState();
+          try {
+            await runQuickEntry(entryId);
+          } catch (error) {
+            const message = error && error.message ? error.message : String(error || "快捷入口运行失败");
+            openQuickEntryNoticeModal(message);
+            modules.ui.logToWorkspace(`快捷入口运行失败：${message.replace(/\s+/g, " ")}`, "warn");
+            updateRunButtonState();
+          } finally {
+            delete actionTarget.dataset.submitting;
+            updateRunButtonState();
+          }
+          return;
+        }
+
+        if (action === "rename-quick-entry") {
+          const entry = modules.state.state.quickEntries.find((item) => String(item.id || "") === String(entryId));
+          openQuickEntryRenameModal(entry);
+          return;
+        }
+
+        if (action === "delete-quick-entry") {
+          const entry = modules.state.state.quickEntries.find((item) => String(item.id || "") === String(entryId));
+          openQuickEntryDeleteModal(entry);
+        }
+      });
+    }
+
+    if (createQuickEntryButton) createQuickEntryButton.addEventListener("click", openQuickEntryNameModal);
+    if (quickEntryNameClose) quickEntryNameClose.addEventListener("click", closeQuickEntryNameModal);
+    if (quickEntryNameCancel) quickEntryNameCancel.addEventListener("click", closeQuickEntryNameModal);
+    if (quickEntryNameSave) quickEntryNameSave.addEventListener("click", saveQuickEntryFromModal);
+    if (quickEntryNameInput) {
+      quickEntryNameInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          void saveQuickEntryFromModal();
+        }
+      });
+    }
+    if (quickEntryDeleteClose) quickEntryDeleteClose.addEventListener("click", closeQuickEntryDeleteModal);
+    if (quickEntryDeleteCancel) quickEntryDeleteCancel.addEventListener("click", closeQuickEntryDeleteModal);
+    if (quickEntryDeleteConfirm) {
+      quickEntryDeleteConfirm.addEventListener("click", async () => {
+        const entryId = quickEntryDialogState.deleteEntryId;
+        const entry = modules.state.state.quickEntries.find((item) => String(item.id || "") === String(entryId));
+        try {
+          await modules.quickEntries.deleteQuickEntry(entryId);
+          modules.ui.logToWorkspace(`快捷入口已删除：${entry ? entry.title : entryId}`, "warn");
+          closeQuickEntryDeleteModal();
+        } catch (error) {
+          modules.runtime.setSummaryStatus(quickEntryDeleteHint, `删除失败：${error.message}`, "error");
+        }
+      });
+    }
+    if (quickEntryNoticeClose) quickEntryNoticeClose.addEventListener("click", closeQuickEntryNoticeModal);
+    if (quickEntryNoticeConfirm) quickEntryNoticeConfirm.addEventListener("click", closeQuickEntryNoticeModal);
+
+    if (runButton) {
+      runButton.addEventListener("click", async () => {
+        try {
+          validateRunPayload();
+          clearLastResult();
+          const payload = buildRunPayload();
+          if (!modules.runtime.isPluginRuntime()) {
+            modules.ui.logToWorkspace(`浏览器预览模式已生成任务负载：${JSON.stringify(payload)}`, "info");
+            return;
+          }
+          if (!payload.apiKey) throw new Error("请先在设置页保存 RunningHub API Key");
+          if (!payload.appId) throw new Error("当前应用缺少有效的 appId，请到设置页重新保存该应用后再运行");
+          if (getActiveRunningTasks().length >= getMaxConcurrentTasks()) {
+            throw new Error(`已达到最大并发数 ${getMaxConcurrentTasks()}，请等待部分任务完成后再继续发送。`);
+          }
+          if (isRunCooldownActive()) {
+            throw new Error("请不要短时间连续点击运行按钮，稍后再试。");
+          }
+
+          markRunCooldown();
+          const fallbackSourceDocument = await captureSourceDocumentInfo();
+          const sourceDocument = resolveSourceDocumentFromImageInputs(
+            modules.state.state.currentApp,
+            modules.state.state.formValues,
+            fallbackSourceDocument
+          );
+          startRunTaskFlow(payload, sourceDocument);
+        } catch (error) {
+          modules.ui.logToWorkspace(error.message, "warn");
+          updateRunButtonState();
+        }
+      });
+    }
+
+    document.addEventListener("click", async (event) => {
+      if (event.target && event.target.closest("#quickEntryNameBackdrop")) {
+        closeQuickEntryNameModal();
+        return;
+      }
+
+      if (event.target && event.target.closest("#quickEntryDeleteBackdrop")) {
+        closeQuickEntryDeleteModal();
+        return;
+      }
+
+      if (event.target && event.target.closest("#quickEntryNoticeBackdrop")) {
+        closeQuickEntryNoticeModal();
+        return;
+      }
+
+      const target = event.target && event.target.closest('[data-action][data-task-id]');
+      if (!target) return;
+
+      const action = target.getAttribute("data-action");
+      if (action === "cancel-running-task") {
+        const taskId = String(target.getAttribute("data-task-id") || "").trim();
+        if (!taskId) return;
+        const currentTask = getRunningTasks().find((item) => String(item.taskId || "") === taskId);
+        const remoteTaskId = String((currentTask && (currentTask.remoteTaskId || currentTask.taskId)) || taskId).trim();
+        if (!remoteTaskId) return;
+        const cancelMethod = "runninghub.cancelTask";
+        const cancelPayload = { apiKey: modules.state.state.settings.apiKey, taskId: remoteTaskId };
+        target.disabled = true;
+        try {
+          stopTaskStatusTracking(remoteTaskId);
+          pendingAutoPlacements.delete(remoteTaskId);
+          await modules.runtime.callHost(cancelMethod, [cancelPayload], { timeoutMs: 20000 });
+          upsertRunningTask({
+            taskId,
+            remoteTaskId,
+            appName: currentTask && currentTask.appName ? currentTask.appName : "",
+            status: "cancelled",
+            detail: "任务已取消。",
+            failureLabel: "已取消",
+            finishedAt: Date.now()
+          });
+          scheduleAccountSummaryRefresh();
+          modules.ui.logToWorkspace(`任务已取消：${remoteTaskId}`, "warn");
+        } catch (error) {
+          modules.ui.logToWorkspace(`取消任务失败：${error.message}`, "error");
+        } finally {
+          target.disabled = false;
+        }
+        return;
+      }
+
+      if (action === "delete-running-task") {
+        const taskId = String(target.getAttribute("data-task-id") || "").trim();
+        if (!taskId) return;
+        deleteRunningTask(taskId);
+        modules.ui.logToWorkspace(`已删除任务卡片：${taskId}`, "info");
+        return;
+      }
+
+      if (action === "open-task-action-url") {
+        const taskId = String(target.getAttribute("data-task-id") || "").trim();
+        const currentTask = getRunningTasks().find((item) => String(item.taskId || "") === taskId);
+        const targetUrl = getTaskActionUrl(currentTask);
+        const targetName = getTaskActionTargetName(currentTask);
+        if (!targetUrl) {
+          modules.ui.logToWorkspace("当前任务没有可打开的准确详情页。", "warn");
+          return;
+        }
+        target.disabled = true;
+        try {
+          if (!modules.runtime.isPluginRuntime()) {
+            global.open(targetUrl, "_blank", "noopener");
+          } else {
+            const result = await modules.runtime.callHost(
+              "shell.openExternal",
+              [targetUrl, `将使用系统默认浏览器打开${targetName}。`],
+              { timeoutMs: 15000 }
+            );
+            if (!result || !result.ok) throw new Error("系统未确认打开成功");
+          }
+          modules.ui.logToWorkspace(`已打开${targetName}${taskId ? `：${taskId}` : ""}`, "info");
+        } catch (error) {
+          modules.ui.logToWorkspace(`打开${targetName}失败：${error.message || error}`, "error");
+        } finally {
+          target.disabled = false;
+        }
+      }
+    });
+  }
+
+  modules.workspace = {
+    setModalOpen,
+    updateRunButtonState,
+    updateThirdPartyDynamicOptions,
+    renderWorkspace,
+    buildRunPayload,
+    collectFormValuesFromDom,
+    captureWorkspaceFormSnapshot,
+    restoreWorkspaceFormSnapshot,
+    bindWorkspaceActions,
+    refreshPhotoshopDocumentStatus
+  };
+})(window);

@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RH Bridge Host</title>
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; background: #1a1a2e; overflow: hidden; }
+    .host-shell { display: flex; flex-direction: column; height: 100%; }
+    .host-status { padding: 6px 12px; font-size: 11px; color: #8a8a9a; background: #16213e; font-family: sans-serif; }
+    .host-status.is-success { color: #4ec9b0; }
+    .host-status.is-warning { color: #dcdcaa; }
+    .host-status.is-info { color: #8a8a9a; }
+    .webview-mount { flex: 1; min-height: 0; }
+    .host-webview { width: 100%; height: 100%; border: none; display: block; }
+  </style>
+</head>
+<body>
+  <div class="host-shell">
+    <div id="hostStatus" class="host-status">RH Bridge</div>
+    <div class="webview-mount">
+      <webview
+        id="pixelrunnerWebview"
+        class="host-webview"
+        width="100%"
+        height="100%"
+        src="plugin:/app.html"
+        uxpAllowInspector="true"></webview>
+    </div>
+  </div>
+
+  <script src="dist/host.bundle.js"></script>
+</body>
+</html>
